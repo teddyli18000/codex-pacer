@@ -17,7 +17,7 @@ struct EngineQuotaHistory {
     private var groupCharts: [String: (QuotaChartData, String, QuotaCycleChartPresentation)] = [:]
     mutating func groupWeeks(provider: AgentProvider, snapshot: QuotaSnapshot, at now: Date) -> [GroupWeek] {
         guard let groups = provider.quotaGroups else { return [] }
-        let context = [L10n.language.rawValue, L10n.locale.identifier, L10n.timeZone.identifier].joined(separator: "|")
+        let context = [L10n.language.rawValue, L10n.locale.identifier, DisplayZone.current.identifier].joined(separator: "|")
         return snapshot.buckets.map { bucket in
             let week = bucket.windows.first { $0.durationMinutes == 10080 }
             if let scope = snapshot.accountScope, history.accountScope == scope, let cycle = history.currentCycle(for: week, at: now) {
@@ -54,7 +54,7 @@ struct EngineQuotaHistory {
         let cycle = snapshot?.accountScope != nil && history.accountScope == snapshot?.accountScope
             ? history.currentCycle(for: window, at: now) : nil
         let data = cycle.map { QuotaChartData(cycle: $0, resetCredits: snapshot?.resetCredits, now: now) }
-        let context = [L10n.language.rawValue, L10n.locale.identifier, L10n.timeZone.identifier].joined(separator: "|")
+        let context = [L10n.language.rawValue, L10n.locale.identifier, DisplayZone.current.identifier].joined(separator: "|")
         if data != chartData || context != formattingContext {
             chartData = data; formattingContext = context
             chart = data.map { QuotaCycleChartPresentation(data: $0) }; chartRevision += 1

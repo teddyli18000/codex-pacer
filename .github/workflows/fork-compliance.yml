@@ -1,0 +1,20 @@
+name: Fork requirements compliance
+
+on:
+  push:
+    branches: [main, 'fork/**']
+  pull_request:
+    branches: [main, 'fork/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fork-compliance:
+    name: Verify fork invariants & contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Run formal fork compliance checks
+        run: python3 scripts/fork/check-fork-requirements.py

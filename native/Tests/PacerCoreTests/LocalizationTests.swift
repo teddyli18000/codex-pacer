@@ -91,6 +91,13 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    func testDisplayZoneDefaultsToSystemAndResolvesIdentifiers() throws {
+        let system = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        XCTAssertEqual(DisplayZone.resolve(nil, system: system), system)
+        XCTAssertEqual(DisplayZone.resolve("system", system: system), system)
+        XCTAssertEqual(DisplayZone.resolve("Asia/Singapore", system: system).identifier, "Asia/Singapore")
+    }
+
     func testResetMomentNamesTheTimeTodayTheWeekdayThisWeekAndOtherwiseTheDate() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Singapore"))

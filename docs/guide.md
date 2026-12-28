@@ -188,7 +188,7 @@ Click the gear in the expanded island to open the main window.
 | **Position & Expand** | Choose Island, Free Move, Menu Bar on Mac, or Taskbar on Windows. Set the display and remembered position for the island, whether to show Pacer in full-screen spaces, when the island hides and how it opens. |
 | **Layout** | Choose and arrange components for **Collapsed Bar**, **Menu Bar** on Mac or **Taskbar** on Windows, and blocks for **Expanded Panel**. Pacer remembers the tab you last used. |
 | **Alerts & Notifications** | Pop-up alerts, alert sound, system notifications and how long ended tasks stay, together at the top. Below, choose warnings and set DeepSeek alerts, the low WorkBuddy credit threshold and reminders for expiring credits and Codex banked resets. |
-| **General** | Open at Login, the Dock icon, language and **Hide Project Names** for screen sharing. |
+| **General** | Open at Login, the Dock icon, language, display time zone and **Hide Project Names** for screen sharing. |
 | **Help & Updates** | Updates, What's New and help. |
 
 Changes apply right away. When an update is available, it shows in the sidebar and on Overview; **Update and Restart** installs it.

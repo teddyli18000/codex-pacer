@@ -282,7 +282,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         model = IslandModel(demo: demoArguments.contains("--demo") || demoArguments.contains("--demo-antigravity"),
                             initiallyExpanded: demoArguments.contains("--expanded"), demoArguments: demoArguments)
         model.makeClaudeCloudMonitor = { PacerMain.makeClaudeCloudMonitor() }
-        updater = AppUpdater(enabled: !model.isDemo)
+        updater = AppUpdater(enabled: false) // Fork releases are installed manually.
         panel = PanelController(model: model)
         reopenObserver = DistributedNotificationCenter.default().addObserver(forName: showExistingIsland,
             object: nil, queue: .main) { [weak self] _ in
