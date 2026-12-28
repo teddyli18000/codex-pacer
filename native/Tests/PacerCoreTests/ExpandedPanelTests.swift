@@ -48,7 +48,7 @@ final class ExpandedPanelTests: XCTestCase {
         XCTAssertNil(Layout.decode(nil)); XCTAssertNil(Layout.decode("not json"))
         XCTAssertNil(Layout.decode(#"{"version":2,"blocks":["tasks"]}"#), "A newer layout reads as automatic")
         XCTAssertNil(Layout.decode(String(repeating: " ", count: Layout.byteLimit + 1)))
-        let known = #""known":["tasks","codex","claude","deepseek","deepseekSpend","deepseekWeek","workbuddy","workbuddy-ai"]"#
+        let known = #""known":["tasks","codex","claude","deepseek","deepseekSpend","deepseekWeek","workbuddy","workbuddy-ai","antigravity"]"#
         let value = try XCTUnwrap(Layout.decode(#"{"version":1,"blocks":["claude","future","tasks","claude"],"# + known + "}"))
         XCTAssertEqual(value.blocks, [.claude, .tasks])
         XCTAssertEqual(value.json, #"{"blocks":["claude","tasks"],"# + known + #","version":1}"#)
@@ -59,15 +59,15 @@ final class ExpandedPanelTests: XCTestCase {
     func testLayoutsSavedBeforeANewBlockGainItOnce() throws {
         // 4.4.4 and earlier wrote no `known` list and never offered WorkBuddy.
         let older = try XCTUnwrap(Layout.decode(#"{"version":1,"blocks":["claude","tasks","deepseek"]}"#))
-        XCTAssertEqual(older.blocks, [.claude, .tasks, .deepseek, .workbuddy, .workbuddyAI],
+        XCTAssertEqual(older.blocks, [.claude, .tasks, .deepseek, .workbuddy, .workbuddyAI, .antigravity],
             "A block added since joins at its usual place")
         XCTAssertEqual(older.visibleBlocks(providers: [.claude, .deepseek]), [.claude, .tasks, .deepseek],
             "It stays hidden while its service is off")
-        XCTAssertEqual(Layout.decode(#"{"version":1,"blocks":["workbuddy-ai","claude"]}"#)?.blocks, [.workbuddy, .workbuddyAI, .claude],
+        XCTAssertEqual(Layout.decode(#"{"version":1,"blocks":["workbuddy-ai","claude"]}"#)?.blocks, [.workbuddy, .workbuddyAI, .claude, .antigravity],
             "A block already placed stays once, and the new one goes before the first block that usually follows it")
         var removed = older; removed.toggle(.workbuddy, providers: all)
-        XCTAssertEqual(Layout.decode(removed.json)?.blocks, [.claude, .tasks, .deepseek, .workbuddyAI], "A removal saved since stays removed")
-        XCTAssertEqual(Layout.decode(#"{"version":1,"blocks":["tasks"],"known":"damaged"}"#)?.blocks, [.tasks, .workbuddy, .workbuddyAI],
+        XCTAssertEqual(Layout.decode(removed.json)?.blocks, [.claude, .tasks, .deepseek, .workbuddyAI, .antigravity], "A removal saved since stays removed")
+        XCTAssertEqual(Layout.decode(#"{"version":1,"blocks":["tasks"],"known":"damaged"}"#)?.blocks, [.tasks, .workbuddy, .workbuddyAI, .antigravity],
             "A damaged list reads as an older layout")
     }
 
@@ -107,15 +107,24 @@ final class ExpandedPanelTests: XCTestCase {
         XCTAssertEqual(Options.decode(String(repeating: " ", count: Options.byteLimit + 1)), defaults)
         XCTAssertEqual(defaults.pageSize, 3); XCTAssertEqual(defaults.rowStyle, .twoLine)
         XCTAssertEqual(defaults.rowFields, Set(Options.RowField.allCases)); XCTAssertEqual(defaults.spendTasks, 2)
-        XCTAssertEqual(defaults.headerActions, Set(Options.HeaderAction.allCases))
+        XCTAssertEqual(defaults.headerActions, [.markRead, .pin, .settings], "Return to Top Center is opt-in")
+        XCTAssertEqual(defaults.menuActions, [], "The opt-in button does not fall into the More menu")
+        XCTAssertEqual(Options.HeaderAction.allCases.filter(\.movesToMenu), [.markRead, .pin, .settings])
+        let recenter = Options.decode(#"{"headerActions":["recenter","pin","future"]}"#)
+        XCTAssertEqual(recenter.headerActions, [.recenter, .pin]); XCTAssertEqual(recenter.menuActions, [.markRead, .settings])
+        XCTAssertTrue(recenter.json.contains(#""headerActions":["pin","recenter"]"#))
         let mixed = Options.decode(#"{"version":9,"pageSize":9,"rowStyle":"oneLine","rowFields":["rate","future"],"codexPeriods":"monthly","claudePeriods":"weekly","spendTasks":3,"weekLine":"no","headerActions":["pin"]}"#)
         XCTAssertEqual(mixed.pageSize, 3); XCTAssertEqual(mixed.rowStyle, .oneLine); XCTAssertEqual(mixed.rowFields, [.rate])
         XCTAssertEqual(mixed.codexPeriods, .both); XCTAssertEqual(mixed.claudePeriods, .weekly)
         XCTAssertEqual(mixed.spendTasks, 2); XCTAssertTrue(mixed.weekLine); XCTAssertEqual(mixed.headerActions, [.pin])
         XCTAssertEqual(Options.decode(#"{"rowFields":[]}"#).rowFields, [], "An empty choice stays empty")
+        XCTAssertTrue(defaults.codexResets, "Codex's banked resets show under its quota by default")
+        XCTAssertFalse(Options.decode(#"{"codexResets":false}"#).codexResets)
+        XCTAssertTrue(Options.decode(#"{"codexResets":"no"}"#).codexResets, "A damaged choice falls back to its default")
 
         var chosen = defaults
         chosen.pageSize = 6; chosen.rowFields = [.model, .rate]; chosen.quotaArrange = .stack; chosen.headerActions = [.settings, .markRead]
+        chosen.codexResets = false
         XCTAssertEqual(Options.decode(chosen.json), chosen)
         XCTAssertTrue(chosen.json.contains(#""rowFields":["rate","model"]"#), "Sets save in a fixed order")
         XCTAssertTrue(chosen.json.contains(#""headerActions":["markRead","settings"]"#))
@@ -286,7 +295,7 @@ final class ExpandedPanelTests: XCTestCase {
         let request = P.Request(providers: [.codex, .claude], language: "en")
         let automatic = try XCTUnwrap(P.project(request))
         XCTAssertNil(automatic.layoutJSON, "Nothing is saved until an edit")
-        XCTAssertEqual(automatic.blocks, ["tasks", "codex", "claude", "deepseek", "workbuddy", "workbuddy-ai"],
+        XCTAssertEqual(automatic.blocks, ["tasks", "codex", "claude", "deepseek", "workbuddy", "workbuddy-ai", "antigravity"],
             "Services that are off keep their places, so a saved layout shows them once turned on")
         XCTAssertEqual(automatic.visible, ["tasks", "codex", "claude"])
         XCTAssertEqual(automatic.catalog.first { $0.id == "deepseek" }?.available, false)
@@ -297,8 +306,8 @@ final class ExpandedPanelTests: XCTestCase {
         var edit = request; edit.action = .init(kind: "shift", block: "tasks", offset: 1)
         let moved = try XCTUnwrap(P.project(edit))
         XCTAssertEqual(moved.visible, ["codex", "tasks", "claude"])
-        XCTAssertEqual(moved.layoutJSON, #"{"blocks":["codex","tasks","claude","deepseek","workbuddy","workbuddy-ai"],"#
-            + #""known":["tasks","codex","claude","deepseek","deepseekSpend","deepseekWeek","workbuddy","workbuddy-ai"],"version":1}"#)
+        XCTAssertEqual(moved.layoutJSON, #"{"blocks":["codex","tasks","claude","deepseek","workbuddy","workbuddy-ai","antigravity"],"#
+            + #""known":["tasks","codex","claude","deepseek","deepseekSpend","deepseekWeek","workbuddy","workbuddy-ai","antigravity"],"version":1}"#)
         var removal = request; removal.layout = #"{"version":1,"blocks":["claude"]}"#; removal.action = .init(kind: "toggle", block: "claude")
         let kept = try XCTUnwrap(P.project(removal))
         XCTAssertEqual(kept.visible, ["claude"]); XCTAssertEqual(kept.catalog.first { $0.id == "claude" }?.locked, true)

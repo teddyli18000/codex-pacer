@@ -11,7 +11,7 @@ internal static class PreferencesRecoveryChecks
             byte[] broken = Encoding.UTF8.GetBytes(index % 2 == 0 ? "{synthetic-damage-" + index : new string('x', PreferencesStore.MaximumBytes + 1));
             File.WriteAllBytes(file, broken);
             var store = new PreferencesStore(file); var loaded = store.Load();
-            Check(!loaded.Unavailable && System.Text.Json.JsonSerializer.Serialize(loaded.Value) == System.Text.Json.JsonSerializer.Serialize(new DesktopPreferences()), "Damaged preferences recover the normal defaults");
+            Check(!loaded.Unavailable && System.Text.Json.JsonSerializer.Serialize(loaded.Value) == System.Text.Json.JsonSerializer.Serialize(new DesktopPreferences { ShowClaudeCloudProjects = true }), "Damaged preferences recover the normal defaults");
             string name = store.TakeRecoveryFileName() ?? throw new InvalidOperationException("Missing recovery notice");
             Check(name == Path.GetFileName(name) && name.StartsWith(Path.GetFileName(file) + ".damaged-") && name.Contains('Z'), "The notice exposes only a UTC backup filename");
             Check(store.TakeRecoveryFileName() == null, "The recovery notice is consumed once");
@@ -31,6 +31,9 @@ internal static class PreferencesRecoveryChecks
         var session = new PreferencesSession(fallback.Value, _ => Task.CompletedTask, protectedStore.Save, value => { acknowledgements++; return Task.FromResult(value); });
         Check(await session.RecoverDefaultsAsync(protectedStore.BackupAndUseDefaults) == PreferencesApplyResult.Applied && acknowledgements == 1,
             "Explicit recovery still waits for the normal engine acknowledgement");
+        Check(session.Current is { DisplayMode: "floating", TaskbarMode: false, ShowClaudeCloudProjects: false,
+            IslandAlertPopups: true, TaskAlertSound: true },
+            "Explicit recovery restores Free Move with cloud projects off and both alert switches on");
         string backup = protectedStore.TakeRecoveryFileName()!;
         Check(File.ReadAllBytes(Path.Combine(root, backup)).SequenceEqual(future) && !protectedStore.HasFutureVersion, "Confirmed recovery quarantines, rather than erases, the future bytes");
         Check(!new PreferencesStore(file).Load().Unavailable && protectedStore.Save(session.Current with { Language = "en" }), "Confirmed defaults and subsequent edits survive restart");

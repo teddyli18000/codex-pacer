@@ -15,8 +15,10 @@ struct EngineCommand: Decodable {
     let supportsHarnessModules: Bool?
 
     struct Parameters: Decodable {
+        var id: String?
         var shell: EngineShellProjection.Request?
         var expanded: Bool?
+        var networkChanged: Bool?
         var discover: Bool?
         var demoStage: Int?
         var codexHome: String?
@@ -36,16 +38,19 @@ struct EngineCommand: Decodable {
         var sourceID: String?
         var hideProjects: Bool?
         var showEmbeddedCodexSessions: Bool?
-        var monitorRemoteControl: Bool?
         var monitorDurable: Bool?
         var monitorWSL: Bool?
         var showEmbeddedClaudeSessions: Bool?
         var showClaudeCloudProjects: Bool?
         var monitorSSH: Bool?
+        var sshHostsOff: SSHHostMonitoring?
         var deepseekSettings: EngineDeepSeekSettings?
+        var taskAlertSound: Bool?
         var reminderSettings: EngineReminderSettings?
         var expandedPanel: EngineExpandedPanelSettings?
         var claudeProgressRing: Bool?
+        /// Settings → Collaboration: Codex for Claude.
+        var codexDelegation: EngineCodexDelegationSettings?
         var codexProgressRing: Bool?
         var deepseekProgressRing: Bool?
         /// Modules whose progress ring is off. A ring is on unless listed.
@@ -59,6 +64,7 @@ struct EngineCommand: Decodable {
         var stale: Bool?
         /// Data folders chosen in Settings for local modules, by module ID.
         /// An empty path restores the default.
+        var harnessQuotaGroups: [String: String]?
         var harnessHomes: [String: String]?
         /// Modules whose task rows leave out the credits each turn used.
         var hiddenTurnCredits: [String]?
@@ -127,6 +133,18 @@ struct EngineFramer {
     }
 }
 
+struct EngineContextLevel: Codable, Equatable {
+    let usedTokens: Int
+    let capacityTokens: Int
+    let fraction: Double
+    let measuredAt: Double
+
+    init(_ level: TaskContextLevel) {
+        usedTokens = level.usedTokens; capacityTokens = level.capacityTokens
+        fraction = level.fraction; measuredAt = level.measuredAt.timeIntervalSince1970
+    }
+}
+
 struct EngineTask: Codable, Equatable {
     let id: String
     let provider: String
@@ -142,6 +160,8 @@ struct EngineTask: Codable, Equatable {
     let model: String?
     let effort: String?
     let tokensPerSecond: Double?
+    let contextLevel: EngineContextLevel?
+    let compactingSince: Double?
     let rateReportedAt: Double?
     let rateIsFresh: Bool
     let rateIsEstimated: Bool
@@ -161,7 +181,9 @@ struct EngineTask: Codable, Equatable {
             : activity.sourceHost ?? L10n.text("common.local")
         sourceID = activity.sourceHostID
         phase = activity.observedPhase(at: now).rawValue; stage = activity.stage.rawValue
-        stageLabel = [.completed, .interrupted].contains(activity.phase) ? activity.endingLabel : activity.stage.label
+        contextLevel = activity.contextLevel.map(EngineContextLevel.init)
+        compactingSince = activity.compactingSince(at: now)?.timeIntervalSince1970
+        stageLabel = compactingSince != nil ? L10n.text("activity.compacting_context") : [.completed, .interrupted].contains(activity.phase) ? activity.endingLabel : activity.stage.label
         model = activity.modelName.map { ModelDisplay.name($0, provider: activity.provider) }; effort = activity.reasoningEffort
         tokensPerSecond = rate?.value; rateReportedAt = rate?.reportedAt.timeIntervalSince1970
         rateIsFresh = rate?.isFresh == true; rateIsEstimated = activity.displayedRateIsEstimated(at: now)
@@ -219,6 +241,18 @@ struct EngineModule: Codable, Equatable {
     var progressConnection: LocalHarnessProgressConnection? = nil
     /// The progress ring card, worded by Core, for a module whose app must trust Pacer's tool.
     var progressGuide: HarnessProgressGuide? = nil
+    struct PendingFloat: Codable, Equatable {
+        let title: String
+        let next: String
+    }
+    var pendingFloat: PendingFloat? = nil
+    var progressApprovals: [String]? = nil
+    var missedProgressConversation: MissedProgressConversation? = nil
+
+    static func approvalIDs(for provider: AgentProvider, in activity: HarnessActivity?) -> [String]? {
+        guard provider == .antigravity else { return nil }
+        return activity?.requests.filter(\.requestsProgressApproval).map(\.id) ?? []
+    }
     /// Registry facts, so the host draws every module from one description.
     var brand: EngineModuleBrand? = nil
     var website: URL? = nil
@@ -233,6 +267,48 @@ struct EngineModule: Codable, Equatable {
     /// How the host opens the app: its URL scheme, the signer its handler
     /// must carry, and where the app installs.
     var launch: EngineModuleLaunch? = nil
+    /// The first row of the module page's Status card (`ModuleMonitoring`), while the module is on.
+    var monitoring: EngineStatusRow? = nil
+    /// Codex's Account row, read from its quota (`CodexAccountState`).
+    var account: EngineStatusRow? = nil
+    var applicationInstalled: Bool? = nil
+    /// Antigravity's "Keep in menu bar": while it is off, closing the window
+    /// quits Antigravity and Settings guides the user to turn it on.
+    var keepsRunningInBackground: Bool? = nil
+    var quotaGroups: EngineQuotaGroups? = nil
+}
+
+/// One Status row as Core words it: its state, tone (`positive`, `neutral`,
+/// `attention`), text, a line under it and at most one action.
+struct EngineStatusRow: Codable, Equatable, Sendable {
+    let state: String
+    let tone: String
+    let text: String
+    var detail: String? = nil
+    /// `openCodex`, `retry`, `rescan`, or `signIn` for an account.
+    var action: String? = nil
+
+    init(_ monitoring: ModuleMonitoring) {
+        state = monitoring.state.rawValue; tone = monitoring.tone.rawValue; text = monitoring.text
+        detail = monitoring.detail; action = monitoring.action?.rawValue
+    }
+    init(_ account: CodexAccountState, opensCodex: Bool) {
+        switch account {
+        case .checking: state = "checking"
+        case .signedIn: state = "signedIn"
+        case .signedOut: state = "signedOut"
+        case .unavailable: state = "unavailable"
+        }
+        tone = account.tone.rawValue; text = account.text; detail = account.detail
+        action = account == .signedOut && opensCodex ? "openCodex" : nil
+    }
+}
+
+struct EngineQuotaGroups: Codable, Equatable {
+    struct Option: Codable, Equatable { let id: String, label: String }
+    let defaultsKey: String, title: String
+    let options: [Option]
+    let selected: String
 }
 
 struct EngineModuleLaunch: Codable, Equatable {
@@ -301,12 +377,34 @@ struct EngineQuota: Codable, Equatable {
     }
 }
 
+struct EngineGroupedQuota: Codable, Equatable {
+    struct Bucket: Codable, Equatable {
+        let id: String
+        let name: String?
+        let windows: [EngineQuota.Window]
+    }
+    let provider: String
+    let capturedAt: Double
+    let accountScope: String?
+    let buckets: [Bucket]
+
+    init(_ value: QuotaSnapshot, provider: AgentProvider, at now: Date) {
+        self.provider = provider.rawValue
+        capturedAt = value.capturedAt.timeIntervalSince1970
+        accountScope = value.accountScope
+        buckets = value.buckets.map { bucket in
+            Bucket(id: bucket.id, name: bucket.name, windows: EngineQuota(value.showing(bucket), provider: provider, at: now).windows)
+        }
+    }
+}
+
 struct EngineNotice: Codable, Equatable {
     struct Action: Codable, Equatable { let kind: String; let title: String; var reference: String? = nil }
     let id: String
     let kind: String
     let title: String
     let detail: String
+    var alert: EngineTaskAlert?
     let category: String?
     let body: String?
     let privateBody: String?
@@ -327,6 +425,82 @@ struct EngineNotice: Codable, Equatable {
     }
 }
 
+/// Codex for Claude's settings from the host (Settings → Collaboration, the
+/// Claude → Codex pair). Absent values keep the defaults; keys from earlier
+/// builds are ignored. Nil or empty model and effort, and a nil fast mode,
+/// follow Codex's configuration.
+struct EngineCodexDelegationSettings: Codable, Equatable, Sendable {
+    var enabled: Bool?
+    /// `ask` (default) or `command`: written into the skill.
+    var trigger: String?
+    var model: String?
+    var effort: String?
+    var fast: Bool?
+    /// `turn` (default), `timed` or `keep`, and the hours for `timed`.
+    var records: String?
+    var recordsHours: Int?
+    /// `read-only`, `workspace-write`, `workspace-write-network` (default) or `danger-full-access`.
+    var sandbox: String?
+    var worktree: Bool?
+    var instructions: String?
+    var memory: Bool?
+    var maxConcurrent: Int?
+    /// 10 or 20 percent; absent never holds runs back.
+    var quotaFloor: Int?
+    func settings(codex: String?) -> ClaudeCodexDelegation.Settings {
+        typealias Settings = ClaudeCodexDelegation.Settings
+        return .init(codex: codex, model: model.flatMap { $0.isEmpty ? nil : String($0.prefix(80)) },
+                     effort: effort.flatMap { $0.isEmpty ? nil : String($0.prefix(16)) }, fast: fast,
+                     trigger: trigger.flatMap(Settings.Trigger.init) ?? .ask, records: records.flatMap(Settings.Records.init) ?? .turn,
+                     recordsHours: recordsHours ?? 24, sandbox: sandbox.flatMap(Settings.Sandbox.init) ?? .workspaceWriteNetwork,
+                     worktree: worktree ?? false, instructions: instructions, memory: memory ?? false,
+                     maxConcurrent: maxConcurrent ?? 3, quotaFloor: quotaFloor)
+    }
+}
+
+/// What Settings → Collaboration shows about Codex for Claude.
+struct EngineCodexDelegationStatus: Codable, Equatable {
+    let enabled: Bool
+    /// The skill is in Pacer's Claude plugin; new Claude sessions load it.
+    let skillInstalled: Bool
+    /// The user-level skill from before Pacer managed it, while it is still there.
+    let legacySkill: String?
+    let codexFound: Bool
+    /// The self-check: `ok`, `missing` or `unknown` sign-in, and the program's version.
+    var login: String? = nil
+    var version: String? = nil
+    var checking: Bool? = nil
+    /// Codex's model catalog for the model picker, and the model its configuration names.
+    var models: [EngineCodexModel]? = nil
+    var defaultModel: String? = nil
+    /// What Codex's configuration picks for effort and fast mode.
+    var defaultEffort: String? = nil
+    var defaultFast: Bool? = nil
+    /// Runs going now, across Claude sessions, and how many may run at once.
+    var running: [EngineRunningDelegation] = []
+    var limit = 3
+    /// Codex threads another Codex process kept from being deleted, still queued.
+    var pending = 0
+    var runsFolder: String? = nil
+    /// Codex's quota windows now, such as "5h 63% · 7d 71%".
+    var quotaText: String? = nil
+    /// The ledger holds a run now, and one that ended; absent otherwise. The
+    /// app keeps each once seen, for the Collaboration guide's steps.
+    var seenRun: Bool? = nil
+    var seenEnded: Bool? = nil
+}
+/// A model from Codex's catalog, with the efforts it supports and its own default effort.
+struct EngineCodexModel: Codable, Equatable {
+    let slug: String
+    let name: String
+    var efforts: [String]? = nil
+    var defaultEffort: String? = nil
+}
+struct EngineRunningDelegation: Codable, Equatable {
+    let parentTitle: String
+    let row: EngineTaskRow
+}
+
 struct EngineNavigationFailure: Codable, Equatable {
     let id: String
     let message: String
@@ -344,6 +518,11 @@ struct EngineSnapshot: Codable, Equatable {
     let sources: [EngineSource]
     let quota: [EngineQuota]
     let notices: [EngineNotice]
+    var alertPalette: EngineAlertPalette?
+    var alertTaskId: String?
+    var alertNoticeId: String?
+    var alertSummary: [EngineAlertGroup]?
+    var alertAnnouncement: String?
     let runningCount: Int
     let waitingCount: Int
     let totalTokensPerSecond: Double?
@@ -366,9 +545,13 @@ struct EngineSnapshot: Codable, Equatable {
     let navigationError: EngineNavigationFailure?
     let openingActivityIDs: [String]?
     var expandedPanel: EngineExpandedPanel? = nil
+    var groupedQuota: [EngineGroupedQuota]? = nil
     var accountCredits: [EngineAccountCredits]? = nil
+    /// Codex task tracking through Pacer's hooks; nil while Codex is not managed.
+    var codexHooks: EngineCodexHooks? = nil
+    /// Settings → Collaboration; nil while the Claude module is off.
+    var codexDelegation: EngineCodexDelegationStatus? = nil
     var wslAvailability: WindowsWSLAvailability?
-    var remoteControlDirectory: RemoteControlDirectoryStatus?
 
     init(sequence: UInt64, demo: Bool, activities: [SessionActivity], requests: [PendingAttentionRequest],
          sources: [EngineSource], quota: [EngineQuota], notices: [IslandNotice], inbox: CompletionInbox,
@@ -378,20 +561,26 @@ struct EngineSnapshot: Codable, Equatable {
          taskPresentation: ActivityTaskPresentation? = nil,
          deepseekConnection: EngineDeepSeekConnection? = nil, claudeConnection: EngineClaudeConnection? = nil,
          claudeCloudConnection: EngineClaudeCloudConnection? = nil, activityLinks: [EngineActivityLink]? = nil,
-         notificationProjections: [EngineNotice]? = nil,
+         notificationProjections: [EngineNotice]? = nil, alertBatch: EngineAlertBatch? = nil,
          navigationError: EngineNavigationFailure? = nil, openingActivityIDs: [String]? = nil, claudeSetup: EngineClaudeHookSetup? = nil,
          claudeRemoteSetups: [EngineClaudeRemoteSetup]? = nil, connections: ConnectionPagePresentation? = nil,
          codexProgressSetup: CodexProgressSetupStatus? = nil, deepseekProgressSetup: DeepSeekProgressSetupStatus? = nil) {
         protocolVersion = EngineProtocol.version; type = "snapshot"; self.sequence = sequence
         self.demo = demo; capturedAt = now.timeIntervalSince1970
-        tasks = activities.sorted { $0.id < $1.id }.map { EngineTask($0, unread: inbox.isUnread($0), hideProjects: hideProjects, at: now) }
+        self.tasks = activities.sorted { $0.id < $1.id }.map { EngineTask($0, unread: inbox.isUnread($0), hideProjects: hideProjects, at: now) }
         self.requests = requests.map(EngineRequest.init); self.sources = sources; self.quota = quota
-        self.notices = notificationProjections ?? notices.map { EngineNotice($0, hideProjects: hideProjects) }
-        let overview = taskPresentation?.overview ?? ActivityOverview(activities: activities, at: now)
+        let tasks = taskPresentation ?? ActivityTaskPresentation(activities: activities, requests: requests, inbox: inbox,
+            options: .init(hideProjects: hideProjects, showsDeepSeekTurnCost: showsDeepSeekTurnCost,
+                           progressRingProviders: progressRingProviders), at: now)
+        let batch = alertBatch ?? EngineAlertBatch(notices: notices, tasks: tasks, observed: activities, hideProjects: hideProjects, at: now)
+        var projected = notificationProjections ?? notices.map { EngineNotice($0, hideProjects: hideProjects) }
+        for index in projected.indices { projected[index].alert = batch.alerts[index] }
+        self.notices = projected
+        if sequence == 1 { alertPalette = .shared }
+        let overview = tasks.overview
         runningCount = overview.running.count; waitingCount = overview.waiting.count
         totalTokensPerSecond = overview.displayedRate; rateIsFresh = overview.rateIsFresh
-        presentation = taskPresentation.map(EnginePresentation.init) ?? EnginePresentation(activities: activities, requests: requests, inbox: inbox, hideProjects: hideProjects, at: now,
-            showsDeepSeekTurnCost: showsDeepSeekTurnCost, progressRingProviders: progressRingProviders)
+        presentation = EnginePresentation(tasks)
         self.wallet = wallet
         self.modules = modules
         self.quotaDashboard = quotaDashboard

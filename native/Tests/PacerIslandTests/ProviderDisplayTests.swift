@@ -289,20 +289,16 @@ final class ProviderDisplayTests: XCTestCase {
             model.receiveClaudeUpdate([completed], statuses: [:], requests: [])
             XCTAssertTrue(model.canOpen(completed))
             XCTAssertTrue(model.isUnreadCompletion(completed))
-            let dispatched = expectation(description: "Navigation dispatch callback"), processed = expectation(description: "Open result processed")
+            let dispatched = expectation(description: "Navigation dispatch callback")
             model.onOpenActivity = { requested in
                 XCTAssertEqual(requested.id, completed.id)
                 dispatched.fulfill()
                 return outcome
             }
-            // Observe the open result once. Expanding after a failed open also
-            // publishes quota progress, which is not another navigation result.
-            model.onStatusChange = { [weak model] in
-                model?.onStatusChange = nil
-                processed.fulfill()
-            }
             model.open(completed)
-            await fulfillment(of: [dispatched, processed], timeout: TestWait.limit)
+            await fulfillment(of: [dispatched], timeout: TestWait.limit)
+            let finished = try await TestWait.until { !model.openingActivityIDs.contains(completed.id) }
+            XCTAssertTrue(finished)
             XCTAssertEqual(model.activities.contains { $0.id == completed.id && $0.turnID == completed.turnID }, !acknowledges)
             XCTAssertEqual(model.isUnreadCompletion(completed), !acknowledges, "Only the actual conversation-open result acknowledges the chat")
             XCTAssertEqual(model.pendingCompletions.map(\.id), acknowledges ? [] : [completed.id])
@@ -517,8 +513,8 @@ final class ProviderDisplayTests: XCTestCase {
         let before = model.selectedProvider
         model.selectProvider(.claude)
         XCTAssertEqual(model.selectedProvider, before)
-        for component in [CompactIslandLayout.Component.quota, .quotaGauge, .quotaLabel, .timeRemaining, .warnings] {
-            XCTAssertFalse(CompactIslandComponent.isVisible(component, model: model))
+        for item in model.compactLayout.quotaItems + [.warnings] {
+            XCTAssertFalse(CompactIslandComponent.isVisible(item, model: model))
         }
         await model.shutdown()
     }
@@ -545,11 +541,13 @@ final class ProviderDisplayTests: XCTestCase {
         model.selectProvider(.claude); model.errorMessage = nil; model.quota = try quota(.claude, used: 90, at: now)
         XCTAssertEqual(CompactIslandComponent.fiveHourAlerts(model).map(\.provider), [.codex, .claude],
             "Each provider keeps its own tinted 5h marker in provider order")
-        XCTAssertEqual(CompactIslandComponent.alternatingProviders(model), [.codex, .claude])
+        let quotaID = try XCTUnwrap(model.compactLayout.quotaItems.first?.rawValue)
+        func alternatingProviders() -> [AgentProvider]? { model.compactPresentation().item(quotaID)?.entries.map(\.provider) }
+        XCTAssertEqual(alternatingProviders(), [.codex, .claude])
         model.quota = nil
-        XCTAssertEqual(CompactIslandComponent.alternatingProviders(model), [.codex], "An unknown value leaves the alternation")
+        XCTAssertEqual(alternatingProviders(), [.codex], "An unknown value leaves the alternation")
         model.selectProvider(.codex); model.quota = nil; model.selectProvider(.claude)
-        XCTAssertEqual(CompactIslandComponent.alternatingProviders(model), [.codex], "With nothing known, one dash remains")
+        XCTAssertEqual(alternatingProviders(), [.codex], "With nothing known, one dash remains")
         model.selectProvider(.codex)
 
         let host = "remote-ssh-discovered:synthetic"

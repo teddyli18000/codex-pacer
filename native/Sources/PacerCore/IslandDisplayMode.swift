@@ -3,11 +3,23 @@ import Foundation
 import CoreGraphics
 #endif
 
-/// Settings offers Notch and Custom (`floating`, placed by `IslandPosition`).
-/// `automatic` remains only as the state before either is chosen: it attaches
+/// Collapsed visibility while attached to the top of a display.
+public enum IslandHideMode: String, CaseIterable, Sendable {
+    case never, idle, always
+
+    public static let defaultsKey = "islandHideMode"
+    public static func load(from defaults: UserDefaults) -> Self {
+        defaults.string(forKey: defaultsKey).flatMap(Self.init(rawValue:)) ?? .never
+    }
+}
+
+/// Settings offers Notch, Custom (`floating`, placed by `IslandPosition`), and Menu Bar.
+/// `automatic` preserves the original default on upgrade. It attaches
 /// on a display with a notch and floats elsewhere, as it always has.
 public enum IslandDisplayMode: String, CaseIterable, Sendable {
-    case automatic, notch, floating
+    case automatic, notch, floating, menuBar
+
+    public var isMenuBar: Bool { self == .menuBar }
 
     public static func load(from defaults: UserDefaults = .standard) -> Self {
         if let value = defaults.string(forKey: "islandDisplayMode"), let mode = Self(rawValue: value) {
@@ -18,6 +30,7 @@ public enum IslandDisplayMode: String, CaseIterable, Sendable {
 
     public func save(to defaults: UserDefaults = .standard) {
         defaults.set(rawValue, forKey: "islandDisplayMode")
+        // Older versions fall back to their default placement for an unknown mode.
         defaults.set(self == .floating, forKey: "floatingIsland")
     }
 

@@ -21,7 +21,6 @@ struct SettingsExpandedPanelPane: View {
     @Binding var options: ExpandedPanelOptions
     @Binding var selection: ExpandedPanelSelection?
     @Binding var quotaStyle: ExpandedQuotaStyle
-    @Binding var retention: Int
     @Binding var showsAppButtons: Bool
     let providers: [AgentProvider]
     /// DeepSeek's former Content choice, which the automatic blocks follow.
@@ -101,8 +100,6 @@ struct SettingsExpandedPanelPane: View {
         case .tasks:
             "\(L10n.text("main.panel.page_size")) \(options.pageSize) · "
                 + L10n.text(options.rowStyle == .oneLine ? "main.panel.row_one" : "main.panel.row_two")
-        case .codex, .claude:
-            periodsLabel(options.periods(for: block.provider ?? .codex))
         case .deepseek:
             L10n.text("main.panel.dial") + " · " + L10n.text(options.deepseekDial == .budget ? "main.panel.dial_budget" : "main.panel.dial_day")
         case .deepseekSpend:
@@ -111,6 +108,7 @@ struct SettingsExpandedPanelPane: View {
             L10n.text("main.panel.week_line") + " · " + L10n.text(options.weekLine ? "main.panel.show" : "main.panel.hide")
         case .workbuddy, .workbuddyAI:
             L10n.text("credits.option.center") + " · " + L10n.text("credits.figure." + center(block).rawValue)
+        default: periodsLabel(options.periods(for: block.provider ?? .codex))
         }
     }
 
@@ -182,12 +180,12 @@ struct SettingsExpandedPanelPane: View {
 
     private func sectionTitle(_ row: [ExpandedPanelLayout.Block]) -> String {
         guard let first = row.first else { return "" }
-        switch first {
+        switch first.group {
         case .tasks:
             return ExpandedPanelPresentation.header(.init(kind: .tasks), budgetDial: false).title
-        case .codex, .claude, .deepseek, .workbuddy, .workbuddyAI:
+        case .quota:
             return ExpandedPanelPresentation.header(.init(kind: .quota, providers: row.compactMap(\.provider)), budgetDial: false).title
-        case .deepseekSpend, .deepseekWeek:
+        case .deepseek:
             return first.label
         }
     }
@@ -261,6 +259,7 @@ struct SettingsExpandedPanelPane: View {
         var symbols: [String] = showsAppButtons ? ["square.grid.2x2"] : []
         if options.headerActions.contains(.markRead) { symbols.append("checkmark.rectangle.stack") }
         if options.headerActions.contains(.pin) { symbols.append("pin") }
+        if options.headerActions.contains(.recenter) { symbols.append("arrow.up.to.line") }
         if options.headerActions.contains(.settings) { symbols.append("gearshape") }
         symbols.append("ellipsis")
         return Button { selection = .actions } label: {
@@ -394,15 +393,8 @@ struct SettingsExpandedPanelPane: View {
                      selection: $options.rowStyle, options: [(.twoLine, L10n.text("main.panel.row_two")),
                                                              (.oneLine, L10n.text("main.panel.row_one"))])
             PanelRow(title: L10n.text("main.panel.fields"), stacked: true) { RowFieldsEditor(options: $options) }
-            PanelRow(title: L10n.text("reminders.retention")) {
-                OutlineMenu(title: L10n.text("reminders.retention"), selection: $retention, options: [
-                    (5, L10n.text("settings.five_minutes")), (15, L10n.text("settings.fifteen_minutes")),
-                    (30, L10n.text("settings.thirty_minutes")), (60, L10n.text("settings.one_hour")),
-                    (240, L10n.text("settings.four_hours")), (0, L10n.text("settings.until_clicked"))])
-            }
+            switchRow(L10n.text("main.panel.context_level"), help: L10n.text("main.panel.context_level_help"), isOn: $options.showContextLevel)
             link(L10n.text("settings.hide_projects"), to: L10n.text("main.panel.in_general"), action: openGeneral)
-        case .block(.codex), .block(.claude):
-            if case .block(let block) = item, let provider = block.provider { quota(provider) }
         case .block(.deepseek):
             segments(L10n.text("main.panel.dial"), help: L10n.text("main.panel.dial_help"),
                      selection: $options.deepseekDial, options: [(.budget, L10n.text("main.panel.dial_budget")),
@@ -423,10 +415,13 @@ struct SettingsExpandedPanelPane: View {
                 quotaLayout(detailsHelp: L10n.text("harness.account.details_help"))
                 link(L10n.text("harness.account.connection"), to: L10n.text("harness.account.open_settings"), action: { openModule(provider) })
             }
+        case .block(let block):
+            if let provider = block.provider { quota(provider) }
         case .actions:
             switchRow(L10n.text("panel.action.apps"), isOn: $showsAppButtons)
             switchRow(L10n.text("panel.action.markRead"), isOn: action(.markRead))
             switchRow(L10n.text("panel.action.pin"), isOn: action(.pin))
+            switchRow(L10n.text("panel.action.recenter"), help: L10n.text("panel.action.recenter_help"), isOn: action(.recenter))
             switchRow(L10n.text("panel.action.settings"), isOn: action(.settings))
         }
     }
@@ -438,6 +433,9 @@ struct SettingsExpandedPanelPane: View {
                            (.fiveHour, L10n.text("main.panel.periods_five"))])
         quotaLayout(detailsHelp: L10n.text("main.panel.details_help"))
         switchRow(L10n.text("main.panel.pace_tick"), help: L10n.text("main.panel.pace_tick_help"), isOn: $options.paceTick)
+        if provider == .codex {
+            switchRow(L10n.text("main.panel.codex_resets"), help: L10n.text("main.panel.codex_resets_help"), isOn: $options.codexResets)
+        }
     }
 
     @ViewBuilder private func quotaLayout(detailsHelp: String) -> some View {
@@ -485,14 +483,7 @@ struct SettingsExpandedPanelPane: View {
 extension ExpandedPanelLayout.Block {
     /// A service's own quota block.
     static func quotaBlock(for provider: AgentProvider) -> Self? {
-        switch provider {
-        case .codex: .codex
-        case .claude: .claude
-        case .deepseek: .deepseek
-        case .workbuddy: .workbuddy
-        case .workbuddyAI: .workbuddyAI
-        default: nil
-        }
+        Self(rawValue: provider.rawValue)
     }
 }
 

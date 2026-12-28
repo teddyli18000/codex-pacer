@@ -1,9 +1,10 @@
-"""Opt-in Claude hook/statusline adapter. Stdout never changes hook decisions.
+"""Opt-in Claude hook/statusline adapter.
 
 Claude Code waits for most hooks, so this file imports only what every call
 needs; slower modules load on the paths that use them. While Pacer's progress
 ring is switched on, a typed UserPromptSubmit adds one fixed line of model
 context, and a Stop that leaves background work running is recorded as a wait.
+It never changes a hook decision.
 """
 import fcntl, json, os, pathlib, sys, time
 
@@ -59,6 +60,12 @@ IDLE=('monitor','dream','auto-mode scan','memory import','memory save')
 # Kinds that never run an agent Pacer shows. Any other kind, new or unlabelled
 # ones included, may, so it keeps the main thread's children open.
 TOOLING=IDLE+('shell','local_powershell','MCP task')
+# Claude Desktop's computer-use tools ask for app access in a dialog of the
+# app's own, and Claude Code sends no permission or notification hook for it.
+# A request still open after ACCESS_WAIT seconds is waiting on the user; one
+# that returns sooner (its apps were already allowed) showed no dialog.
+ACCESS_TOOLS=('mcp__computer-use__request_access','mcp__computer-use__request_teach_access')
+ACCESS_WAIT=5
 def background_agents(tasks):
     # Claude Code lists every in-flight background task of the session here,
     # also agents that subagents launched; foreground agents are left out.
@@ -103,16 +110,22 @@ def progress_context(home,value):
     # A typed prompt starts a request; compaction can drop the earlier line.
     # Only a session that has Pacer's plugin is asked to use its tool.
     event=value.get('hook_event_name');session=ident(value.get('session_id'))
-    if value.get('agent_id') is not None or not session or not ring_on(home):return
+    if event not in ('SessionStart','UserPromptSubmit','SubagentStart') or not session or not ring_on(home):return
+    child=ident(value.get('agent_id'))
+    if value.get('agent_id') is not None and (event!='SubagentStart' or not child or child==session):return
+    if event=='SubagentStart' and not child:return
     if event=='SessionStart' and value.get('source')!='compact':
         ready=plugin_enabled(home);spool(home,[],session,lambda state:state.update(ready=ready));return
     typed=event=='UserPromptSubmit' and not machine_prompt(value)
-    if not typed and not (event=='SessionStart' and value.get('source')=='compact'):return
+    if not typed and not child and not (event=='SessionStart' and value.get('source')=='compact'):return
     live=plugin_live(home)
     def begin(state):
         if live:state['ready']=True
         return state.get('ready') is True
-    if spool(home,[],session,begin):sys.stdout.write(json.dumps({'hookSpecificOutput':{'hookEventName':event,'additionalContext':progress_prompt()}},separators=(',',':')));sys.stdout.flush()
+    if spool(home,[],session,begin):
+        prompt=progress_prompt()
+        if child:prompt=prompt.replace('their current request','your assigned subtask')+' Skip reporting if this tool is unavailable to you.'
+        sys.stdout.write(json.dumps({'hookSpecificOutput':{'hookEventName':event,'additionalContext':prompt}},separators=(',',':')));sys.stdout.flush()
 def progress_display(home,value):
     # The estimate is read from the tool's input as Claude calls it; only the number is kept.
     event=value.get('hook_event_name');session=ident(value.get('session_id'))
@@ -138,6 +151,69 @@ def progress_stop(home,value):
     row={'origin':'hook','sessionId':session,'at':time.time(),'kind':'waiting','background':waited,'wakeups':wakeups}
     if ident(value.get('prompt_id')):row['promptId']=ident(value.get('prompt_id'))
     spool(home,[row])
+def detached(command):
+    import subprocess
+    options={'stdin':subprocess.DEVNULL,'stdout':subprocess.DEVNULL,'stderr':subprocess.DEVNULL,'close_fds':True}
+    if os.name=='nt':options['creationflags']=0x08000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    else:options['start_new_session']=True
+    subprocess.Popen(command,**options)
+def sweep_due(root,session):
+    # The admission lock stays in runs/ even when every session is gone.
+    if not (root/'pending-deletes.txt').exists():
+        try:
+            with os.scandir(str(root/'runs')) as entries:
+                if not any(entry.name!=session and entry.is_dir(follow_symlinks=False) for entry in entries):return False
+        except FileNotFoundError:return False
+    fd=private_open(root/'sweep.stamp',os.O_CREAT|os.O_RDWR)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        stamp=os.fstat(fd)
+        if stamp.st_size and 0<=time.time()-stamp.st_mtime<600:return False
+        os.write(fd,b'1')
+        return True
+    finally:os.close(fd)
+def codex_turn_end(home,value):
+    # Other hooks can continue this turn. Only the detached runner waits for the summary.
+    session=ident(value.get('session_id'))
+    if value.get('hook_event_name')!='Stop' or value.get('agent_id') is not None or not session:return
+    root=home/'pacer'/'codex';folder=root/'runs'/session;runner=root/'runner.py'
+    if not runner.is_file():return
+    tasks=value.get('background_tasks')
+    if isinstance(tasks,list) and any(isinstance(task,dict) and task.get('type') not in IDLE for task in tasks):return
+    command=[sys.executable]+(['-S'] if sys.flags.no_site else [])+[str(runner)]
+    transcript=value.get('transcript_path')
+    if folder.is_dir() and isinstance(transcript,str) and transcript:
+        try:
+            import hashlib, stat
+            at=time.time()
+            if stat.S_ISREG(os.stat(transcript).st_mode):
+                with open(transcript,'rb') as handle:
+                    info=os.fstat(handle.fileno());size=info.st_size
+                    handle.seek(max(0,size-64))
+                    tail=hashlib.sha256(handle.read(min(size,64))).hexdigest()
+                cursor=dict(offset=size,dev=info.st_dev,ino=info.st_ino,tail=tail,at=at)
+                detached(command+['turn-end','--session',session,'--transcript',transcript,'--cursor',json.dumps(cursor)])
+        except (OSError,ValueError):pass
+    if sweep_due(root,session):detached(command+['sweep','--session',session])
+def watch_access(home,thread,session,item):
+    # A detached copy of this program checks the request once, after this
+    # hook has returned, so Claude never waits for the check.
+    detached([sys.executable]+(['-S'] if sys.flags.no_site else [])+[os.path.abspath(sys.argv[0]),'access',str(home),thread,session,item,str(ACCESS_WAIT)])
+def access_wait(home,thread,session,item,delay):
+    # The tool's end, a new prompt, a stop or the session's end removes it from
+    # the waiting tools, so a request found there after the delay is still showing its dialog.
+    time.sleep(delay)
+    folder=home/'pacer';lockfd=private_open(folder/'events.lock',os.O_CREAT|os.O_RDWR)
+    try:
+        fcntl.flock(lockfd,fcntl.LOCK_EX);state=read_object(folder/'hook-state.json').get(thread)
+        if not isinstance(state,dict) or not any(isinstance(entry,list) and entry[:1]==[item] for entry in state.get('pendingTools',[])):return
+        row={'origin':'hook','sessionId':thread,'at':time.time(),'itemId':item,'kind':'approval'}
+        if ident(state.get('promptId')):row['promptId']=ident(state.get('promptId'))
+        if thread!=session:row['parentId']=session
+        fd=private_open(folder/'events.jsonl',os.O_CREAT|os.O_APPEND|os.O_WRONLY)
+        try:os.write(fd,json.dumps(row,separators=(',',':'),ensure_ascii=True).encode()+b'\n')
+        finally:os.close(fd)
+    finally:os.close(lockfd)
 def statusline(home,value,raw):
     import math
     rates=value.get('rate_limits');payload={}
@@ -171,6 +247,63 @@ def statusline(home,value,raw):
         import subprocess
         try:subprocess.run(previous['command'],shell=True,input=raw,stdout=sys.stdout,stderr=subprocess.DEVNULL,timeout=10)
         except subprocess.SubprocessError:pass
+def read_settings(path):
+    # Project and managed settings may be links or owned by an administrator,
+    # so this read-only lookup does not use private_open.
+    try:
+        with open(str(path),'rb') as handle:raw=handle.read(1024*1024+1)
+        value=json.loads(raw) if len(raw)<=1024*1024 else {}
+        return value if isinstance(value,dict) else {}
+    except (OSError,ValueError):return {}
+def window_size(raw):
+    if raw=='auto':return raw
+    return raw if type(raw) is int and 100000<=raw<=10**8 else None
+def compact_window(home,value):
+    # Where Claude Code auto-compacts, for the context ring's full mark: the
+    # window from CLAUDE_CODE_AUTO_COMPACT_WINDOW, else settings (per model,
+    # then top level; a file with a top-level value replaces lower files' per-
+    # model ones), else Claude's auto size. Only sizes and switches are kept.
+    env=os.environ
+    def truthy(name):return (env.get(name) or '').strip().lower() in ('1','true','yes','on')
+    out={}
+    if truthy('DISABLE_AUTO_COMPACT') or truthy('DISABLE_COMPACT'):out['off']=True
+    if truthy('CLAUDE_CODE_DISABLE_1M_CONTEXT'):out['no1m']=True
+    if (env.get('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE') or '').strip():out['pct']=True
+    text=(env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW') or '').strip()
+    if text:
+        scale={'k':1000,'m':1000000}.get(text[-1:].lower())
+        try:tokens=float(text[:-1] if scale else text)*(scale or 1)
+        except ValueError:tokens=0
+        # Below 100k counts as 100k. Claude Desktop on Anthropic's API ignores
+        # a size under 200k.
+        if 1<=tokens<=10**8:
+            tokens=max(100000,int(round(tokens)))
+            if not (tokens<200000 and env.get('CLAUDE_CODE_ENTRYPOINT')=='claude-desktop' and not env.get('ANTHROPIC_BASE_URL')):out['env']=tokens
+    project=env.get('CLAUDE_PROJECT_DIR') or value.get('cwd')
+    files=[home/'settings.json']
+    if isinstance(project,str) and 0<len(project)<=4096:
+        files+=[pathlib.Path(project)/'.claude'/'settings.json',pathlib.Path(project)/'.claude'/'settings.local.json']
+    if sys.platform=='darwin':files.append(pathlib.Path('/Library/Application Support/ClaudeCode/managed-settings.json'))
+    elif sys.platform=='win32':files.append(pathlib.Path(env.get('ProgramFiles') or 'C:\\Program Files')/'ClaudeCode'/'managed-settings.json')
+    else:files.append(pathlib.Path('/etc/claude-code/managed-settings.json'))
+    enabled=None;default=None;models={}
+    for path in files:
+        data=read_settings(path)
+        if isinstance(data.get('autoCompactEnabled'),bool):enabled=data['autoCompactEnabled']
+        top=window_size(data.get('autoCompactWindow'))
+        if top is not None:default=top;models={}
+        per=data.get('modelSettings')
+        if isinstance(per,dict):
+            for key,entry in per.items():
+                size=window_size(entry.get('autoCompactWindow')) if isinstance(entry,dict) else None
+                if size is not None and isinstance(key,str) and len(key)<=128 and (key in models or len(models)<32):models[key]=size
+    if enabled is None:
+        config=home.parent/'.claude.json' if home==pathlib.Path(os.path.expanduser('~/.claude')) else home/'.claude.json'
+        enabled=read_settings(config).get('autoCompactEnabled')
+    if enabled is False:out['off']=True
+    if default is not None:out['default']=default
+    if models:out['models']=models
+    return out
 def hook(home,value):
     session=ident(value.get('session_id'));event=value.get('hook_event_name')
     if not session or not isinstance(event,str):return
@@ -196,8 +329,9 @@ def hook(home,value):
         if display and state.get('promptId')!=ident(value.get('prompt_id')):return
         # Prompt suggestions and other internal agents emit tool/stop hooks
         # without SubagentStart. They are not user task children.
-        if agent and event!='SubagentStart' and state.get('spawned') is not True:return
-        if event=='SubagentStart':state['spawned']=True
+        if agent and (agent==session or (event!='SubagentStart' and state.get('spawned') is not True)):return
+        if event=='SubagentStart':state['spawned']=True;state['parentId']=session
+        if agent and state.get('parentId',session)!=session:return
         prompt=ident(value.get('prompt_id')) or state.get('promptId')
         if display and not prompt:return
         if event=='UserPromptSubmit':prompt=ident(value.get('prompt_id')) or new_id()
@@ -219,9 +353,16 @@ def hook(home,value):
         # the Agent SDK use sdk-*. Only that yes/no is recorded.
         entry=os.environ.get('CLAUDE_CODE_ENTRYPOINT')
         if entry:meta['embedded']=entry.startswith('sdk-')
+        # The main conversation's auto-compact window. Settings are reread when a
+        # session starts, at each prompt and before a compaction.
+        if not agent:
+            if event in ('SessionStart','UserPromptSubmit','PreCompact') or not isinstance(state.get('compact'),dict):
+                try:state['compact']=compact_window(home,value)
+                except (OSError,ValueError,TypeError):pass
+            if isinstance(state.get('compact'),dict):meta['compactWindow']=state['compact']
         # Every event row already carries routing; repeat display metadata only
         # when it changes or a new turn begins, halving routine spool writes.
-        signature=json.dumps([meta.get(name) for name in ('project','parentId','model','title','embedded')])
+        signature=json.dumps([meta.get(name) for name in ('project','parentId','model','title','embedded','compactWindow')],sort_keys=True)
         if event in ('SessionStart','UserPromptSubmit','SubagentStart') or state.get('meta')!=signature:
             rows.append(meta);state['meta']=signature
         item=ident(value.get('tool_use_id')) or ident(value.get('elicitation_id')) or 'attention'
@@ -243,11 +384,12 @@ def hook(home,value):
             state['permissionKind']=match[-1][3] if match else 'approval'
         elif event=='PermissionRequest':state['permissionKind']=next((entry[3] for entry in pending if entry[0]==item),'approval')
         if event in ('PostToolUse','PostToolUseFailure','PermissionDenied'):pending=[entry for entry in pending if entry[0]!=item]
-        if event in ('UserPromptSubmit','Stop','StopFailure'):
+        if event in ('UserPromptSubmit','Stop','StopFailure','SessionEnd'):
             pending=[];state.pop('permissionToolId',None);state.pop('permissionKind',None)
         if pending:state['pendingTools']=pending
         else:state.pop('pendingTools',None)
         if event=='PreToolUse':state['lastToolId']=item
+        watch=(thread,session,item) if event=='PreToolUse' and item!='attention' and value.get('tool_name') in ACCESS_TOOLS else None
         if event=='PermissionRequest':state['permissionToolId']=item
         if event=='Elicitation':state['elicitationId']=item
         if event=='Notification':
@@ -263,7 +405,7 @@ def hook(home,value):
             state.pop('permissionToolId',None);state.pop('permissionKind',None)
         if event=='ElicitationResult' and state.get('elicitationId')==item:state.pop('elicitationId',None)
         row['itemId']=item
-        mapping={'UserPromptSubmit':'prompt','PreToolUse':'toolStart','PostToolUse':'toolEnd','PostToolUseFailure':'toolEnd','PermissionDenied':'toolEnd','PermissionRequest':'approval','Stop':'stopRequested','StopFailure':'failure','SubagentStart':'subagentStart','SubagentStop':'stopRequested','SessionEnd':'unavailable','Elicitation':'input','ElicitationResult':'attentionCleared'}
+        mapping={'PreCompact':'preCompact','PostCompact':'postCompact','UserPromptSubmit':'prompt','PreToolUse':'toolStart','PostToolUse':'toolEnd','PostToolUseFailure':'toolEnd','PermissionDenied':'toolEnd','PermissionRequest':'approval','Stop':'stopRequested','StopFailure':'failure','SubagentStart':'subagentStart','SubagentStop':'stopRequested','SessionEnd':'unavailable','Elicitation':'input','ElicitationResult':'attentionCleared'}
         kind=mapping.get(event)
         if event=='PermissionRequest':kind=permission
         if display:
@@ -284,6 +426,14 @@ def hook(home,value):
             if event=='Stop' and not agent and isinstance(value.get('background_tasks'),list):row['agents']=background_agents(value['background_tasks'])
             rows.append(row)
         response=value.get('tool_response')
+        # A child's tool completion belongs to the run admitted by SubagentStart.
+        # Keep the parent's existing PreToolUse path and never write its progress here.
+        if agent and prompt and event=='PostToolUse' and value.get('tool_name') in TOOLS and ring_on(home):
+            arguments=value.get('tool_input')
+            percent=arguments.get('percent') if isinstance(arguments,dict) else None
+            failed=isinstance(response,dict) and (response.get('isError') is True or response.get('is_error') is True)
+            if type(percent) is int and 0<=percent<=100 and not failed:
+                rows.append(dict(row,kind='progress',progress=percent))
         # A forked Skill such as /code-review runs in a sub-agent and reports
         # 'forked'; 'background' marks a launch whose outcome arrives later.
         status=response.get('status') if isinstance(response,dict) else None
@@ -305,9 +455,15 @@ def hook(home,value):
             fd=private_open(path,os.O_CREAT|os.O_APPEND|os.O_WRONLY)
             try:os.write(fd,b''.join(json.dumps(row,separators=(',',':'),ensure_ascii=True).encode()+b'\n' for row in rows))
             finally:os.close(fd)
+        return watch
     finally:os.close(lockfd)
 def main():
     if len(sys.argv)<3:return
+    if sys.argv[1]=='access':
+        # watch_access's detached check; it reads no input.
+        if len(sys.argv)==7 and all(ident(part)==part for part in sys.argv[3:6]):
+            access_wait(pathlib.Path(sys.argv[2]).expanduser(),sys.argv[3],sys.argv[4],sys.argv[5],min(max(float(sys.argv[6]),0.0),10.0))
+        return
     raw=sys.stdin.buffer.read(1024*1024+1)
     if len(raw)>1024*1024:return
     home=pathlib.Path(sys.argv[2]).expanduser();value=json.loads(raw)
@@ -316,11 +472,13 @@ def main():
     elif sys.argv[1]=='hook':
         # The spool and the progress paths are independent: a busy spool lock
         # or a full disk must not drop the progress instruction or estimate.
-        try:hook(home,value)
+        watch=None
+        try:watch=hook(home,value)
         finally:
-            for extra in (progress_context,progress_display,progress_stop):
+            for extra in (progress_context,progress_display,progress_stop,codex_turn_end):
                 try:extra(home,value)
                 except OSError:pass
+        if watch:watch_access(home,*watch)
 if __name__=='__main__':
     try:main()
     except (OSError,ValueError,ImportError):pass

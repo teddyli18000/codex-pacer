@@ -35,11 +35,13 @@ final class CompactComponentOptionsTests: XCTestCase {
 
     func testEveryChoiceFallsBackOnItsOwnAndSavesSortedJSON() throws {
         let defaults = CompactComponentOptions()
+        XCTAssertEqual(defaults.multiRing, .average)
+        XCTAssertEqual(CompactComponentOptions.decode(#"{"multiRing":"service"}"#).multiRing, .service)
         XCTAssertEqual(CompactComponentOptions.decode(nil), defaults)
         XCTAssertEqual(CompactComponentOptions.decode("not json"), defaults)
         XCTAssertEqual(CompactComponentOptions.decode(String(repeating: " ", count: CompactComponentOptions.byteLimit + 1)), defaults)
         let mixed = CompactComponentOptions.decode(#"{"version":7,"multiRing":"future","statusShow":"count","warningLimit":99,"paceTick":"yes","ringLayout":"split"}"#)
-        XCTAssertEqual(mixed.multiRing, .service); XCTAssertEqual(mixed.statusShow, .count)
+        XCTAssertEqual(mixed.multiRing, .average); XCTAssertEqual(mixed.statusShow, .count)
         XCTAssertEqual(mixed.warningLimit, 2); XCTAssertTrue(mixed.paceTick); XCTAssertEqual(mixed.ringLayout, .split)
         XCTAssertEqual(CompactComponentOptions.decode(#"{"warningLimit":0}"#).warningLimit, 0)
         XCTAssertTrue(defaults.ringDim, "The ring the alternating value is not naming dims by default")
@@ -47,6 +49,23 @@ final class CompactComponentOptionsTests: XCTestCase {
         XCTAssertEqual(CompactComponentOptions.decode(chosen.json), chosen)
         XCTAssertTrue(chosen.json.hasPrefix(#"{"clockShow":"always","endMark":true"#))
         XCTAssertTrue(chosen.json.contains(#""version":1"#))
+    }
+
+    func testReadingChoicesAreOnlySavedAfterSelectionAndDecodeIndependently() throws {
+        XCTAssertEqual(CompactComponentOptions().ringLayout, .concentric)
+        for raw in ["concentric", "sideBySide", "split", "future"] {
+            let old = CompactComponentOptions.decode(#"{"ringLayout":"\#(raw)"}"#)
+            XCTAssertEqual(old.ringLayout, CompactComponentOptions.RingLayout(rawValue: raw) ?? .concentric)
+            XCTAssertNil(old.firstReading); XCTAssertNil(old.secondReading)
+            XCTAssertFalse(old.json.contains("Reading"))
+        }
+        var chosen = CompactComponentOptions()
+        chosen.ringLayout = .single
+        chosen.secondReading = .init(provider: .claude, measure: "7d", bucket: "claude/sonnet")
+        XCTAssertEqual(CompactComponentOptions.decode(chosen.json), chosen)
+        let mixed = CompactComponentOptions.decode(#"{"firstReading":"broken","secondReading":{"provider":"claude","measure":"7d"},"paceTick":false}"#)
+        XCTAssertNil(mixed.firstReading); XCTAssertEqual(mixed.secondReading, .init(provider: .claude, measure: "7d"))
+        XCTAssertFalse(mixed.paceTick)
     }
 
     func testOptionsAndSizeAreOptionalOnTheWireAndOnlyOversizedTextRejects() throws {

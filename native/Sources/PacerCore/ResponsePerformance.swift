@@ -48,8 +48,15 @@ public struct ResponsePerformance: Equatable, Sendable {
 
 /// Keeps only numeric timing/counter metadata. No text or tool output is stored.
 struct ResponsePerformanceMeter: Equatable, Sendable {
-    private struct Window: Equatable, Sendable { let start: Date; let end: Date }
+    // Short replays are cheaper to scan. Identical named histories need
+    // only a uniqueness check. Mixed histories need extra window lookups.
+    static let indexedReplayMinimumResponses = 112
+    private static let identicalReplayMinimum = 24
+    private static let windowReplayMinimum = 224
+
+    private struct Window: Hashable, Sendable { let start: Date; let end: Date }
     private(set) var latest: ResponsePerformance?
+    private(set) var settledResponses: [ResponsePerformance] = []
     private(set) var firstTokenLatency: TimeInterval?
     private var turnID: String?
     private var turnStart: Date?
@@ -114,7 +121,10 @@ struct ResponsePerformanceMeter: Equatable, Sendable {
         if cached {
             if previous != nil, previous != total {
                 responseStart = nil; generatedEnd = nil; pendingWindow = nil; ambiguousWindow = false
-                if latest?.source == .runtimeUsage { latest = nil }
+                if let latest, latest.source == .runtimeUsage {
+                    settledResponses.removeAll { $0 == latest }
+                    self.latest = nil
+                }
             }
             return
         }
@@ -131,6 +141,7 @@ struct ResponsePerformanceMeter: Equatable, Sendable {
         if let sample = ResponsePerformance(responseID: nil, turnID: turnID, outputTokens: last, reasoningTokens: reasoning,
             startedAt: window.start, completedAt: window.end, source: .runtimeUsage) {
             latest = sample
+            record(sample)
         }
         consumeWindow(at: date)
     }
@@ -141,7 +152,7 @@ struct ResponsePerformanceMeter: Equatable, Sendable {
            date.timeIntervalSince(old.completedAt) <= 30,
            let exact = ResponsePerformance(responseID: id, turnID: turn, outputTokens: output, reasoningTokens: reasoning,
                startedAt: old.startedAt, completedAt: old.completedAt, source: .requestUsage) {
-            latest = exact; seenResponses.append(id)
+            latest = exact; record(exact); seenResponses.append(id)
             return
         }
         guard let window = window, date >= window.end, date.timeIntervalSince(window.end) <= 30 else { return }
@@ -149,6 +160,7 @@ struct ResponsePerformanceMeter: Equatable, Sendable {
         if let sample = ResponsePerformance(responseID: id, turnID: turn, outputTokens: output, reasoningTokens: reasoning,
             startedAt: window.start, completedAt: window.end, source: .requestUsage) {
             latest = sample
+            record(sample)
         }
         consumeWindow(at: date)
     }
@@ -163,13 +175,93 @@ struct ResponsePerformanceMeter: Equatable, Sendable {
     }
     mutating func merge(from other: Self) {
         guard turnID == other.turnID else { return }
-        apply(sample: other.latest, latency: other.firstTokenLatency)
+        apply(sample: other.latest, latency: other.firstTokenLatency, responses: other.settledResponses)
     }
-    mutating func apply(sample: ResponsePerformance?, latency: TimeInterval?) {
+    mutating func apply(sample: ResponsePerformance?, latency: TimeInterval?, responses: [ResponsePerformance] = []) {
         if firstTokenLatency == nil, let latency, latency.isFinite, latency >= 0 { firstTokenLatency = latency }
+        if !responses.isEmpty { replay(responses) }
         guard let sample, sample.turnID == turnID else { return }
+        record(sample)
         if latest == nil || sample.supersedes(latest!) {
             latest = sample
+        }
+    }
+
+    private mutating func replay(_ responses: [ResponsePerformance]) {
+        let identical = responses.count >= Self.identicalReplayMinimum && responses == settledResponses
+        if identical || responses.count >= Self.indexedReplayMinimumResponses {
+            let needsWindows = responses.contains { $0.responseID == nil }
+            let minimum = identical ? Self.indexedReplayMinimumResponses : Self.windowReplayMinimum
+            if !needsWindows || responses.count >= minimum {
+                replayIndexed(responses, identical: identical, needsWindows: needsWindows)
+                return
+            }
+        }
+        for response in responses where response.turnID == turnID { record(response) }
+    }
+
+    private mutating func replayIndexed(_ responses: [ResponsePerformance], identical: Bool, needsWindows: Bool) {
+        // A named sample can match an earlier anonymous window before its ID.
+        // An anonymous sample can match any response in its window. Reverse
+        // insertion preserves the first position even after ID collisions.
+        var ids: [String: Int] = [:]
+        var anonymous: [Window: Int] = [:]
+        var windows: [Window: Int] = [:]
+        let needsIDs = !needsWindows || responses.contains { $0.responseID != nil }
+        if needsIDs { ids.reserveCapacity(max(settledResponses.count, responses.count)) }
+        if needsWindows { windows.reserveCapacity(max(settledResponses.count, responses.count)) }
+        for i in settledResponses.indices.reversed() {
+            let old = settledResponses[i]
+            if needsIDs {
+                if let id = old.responseID { ids[id] = i }
+                else { anonymous[Window(start: old.startedAt, end: old.completedAt)] = i }
+            }
+            if needsWindows { windows[Window(start: old.startedAt, end: old.completedAt)] = i }
+        }
+        // Replaying even an identical array can correct a duplicate ID.
+        if identical {
+            if !needsWindows, ids.count == responses.count { return }
+            if windows.count == responses.count, !needsIDs || ids.count + anonymous.count == responses.count { return }
+        }
+        for (offset, sample) in responses.enumerated() where sample.turnID == turnID {
+            let window = Window(start: sample.startedAt, end: sample.completedAt)
+            let index: Int?
+            if let id = sample.responseID {
+                let named = ids[id]
+                if let earlier = anonymous[window] { index = min(earlier, named ?? earlier) }
+                else { index = named }
+            } else { index = windows[window] }
+            if let index {
+                let old = settledResponses[index]
+                guard sample.supersedes(old) else { continue }
+                settledResponses[index] = sample
+                // A changed key can expose a later match. Discard the index
+                // and replay just the remaining suffix against the new order.
+                if old.responseID != sample.responseID ||
+                    (needsWindows && (old.startedAt != sample.startedAt || old.completedAt != sample.completedAt)) {
+                    for rest in responses.dropFirst(offset + 1) where rest.turnID == turnID { record(rest) }
+                    return
+                }
+            } else {
+                let next = settledResponses.count
+                if let id = sample.responseID { ids[id] = next }
+                else if needsIDs { anonymous[window] = next }
+                if needsWindows, windows[window] == nil { windows[window] = next }
+                settledResponses.append(sample)
+            }
+        }
+    }
+
+    private mutating func record(_ sample: ResponsePerformance) {
+        // Usage can replay, or a precise request measurement can replace a
+        // previously settled estimate for that response.
+        if let index = settledResponses.firstIndex(where: { old in
+            if let id = sample.responseID, let oldID = old.responseID { return id == oldID }
+            return sample.startedAt == old.startedAt && sample.completedAt == old.completedAt
+        }) {
+            if sample.supersedes(settledResponses[index]) { settledResponses[index] = sample }
+        } else {
+            settledResponses.append(sample)
         }
     }
 }

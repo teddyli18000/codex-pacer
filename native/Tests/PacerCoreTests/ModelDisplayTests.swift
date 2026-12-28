@@ -10,7 +10,11 @@ final class ModelDisplayTests: XCTestCase {
         XCTAssertEqual(ModelDisplay.name("claude-sonnet-4"), "Sonnet 4")
         XCTAssertEqual(ModelDisplay.name("claude-haiku-4-5-20251001"), "Haiku 4.5", "Snapshot dates are dropped")
         XCTAssertEqual(ModelDisplay.name("claude-3-5-sonnet-20241022"), "Sonnet 3.5", "Older Claude ids put the version first")
-        XCTAssertEqual(ModelDisplay.name("gpt-6.1-sol"), "GPT-6.1 Sol")
+        XCTAssertEqual(ModelDisplay.name("gpt-6.1-sol"), "Sol 6.1", "Luna, Terra, Sol and Astra read by name, without GPT")
+        XCTAssertEqual(ModelDisplay.name("gpt-6.2-astra"), "Astra 6.2")
+        XCTAssertEqual(ModelDisplay.name("GPT-6.2-Luna"), "Luna 6.2")
+        XCTAssertEqual(ModelDisplay.name("gpt-6.2-terra"), "Terra 6.2")
+        XCTAssertEqual(ModelDisplay.name("gpt-6.2-sol-preview"), "GPT-6.2 Sol Preview", "Other variants keep the full name")
         XCTAssertEqual(ModelDisplay.name("gpt-5.1-codex-max"), "GPT-5.1 Codex Max")
         XCTAssertEqual(ModelDisplay.name("gpt-5-mini"), "GPT-5 mini")
         XCTAssertEqual(ModelDisplay.name("gpt-4o"), "GPT-4o")
@@ -132,6 +136,32 @@ final class ModelDisplayTests: XCTestCase {
         XCTAssertNil(configured.modelName, "Thread configuration does not name the active turn's model")
         XCTAssertNil(configured.reasoningEffort)
         XCTAssertTrue(configured.isInternalReview, "A configured review model still marks the thread as a review")
+    }
+
+    func testSSHSendsOnlyWindowCountsAndCompactionMarkers() throws {
+        let output = try python(SessionLogProbe.library + #"""
+
+        count=sanitize({'type':'event_msg','payload':{'type':'token_count','info':{'model_context_window':112000,
+            'last_token_usage':{'total_tokens':76000,'output_tokens':22,'unknown':'fixture'}}}})
+        end=sanitize({'type':'compacted','payload':{'message':'fixture'}})
+        item=sanitize({'type':'event_msg','payload':{'type':'item_completed','thread_id':'thread','turn_id':'turn',
+            'started_at_ms':1800000000000,'item':{'type':'ContextCompaction','summary':'fixture'}}})
+        import io
+        start={'type':'event_msg','timestamp':'2027-01-15T08:00:00Z','payload':{'type':'task_started','turn_id':'turn'}}
+        item['timestamp']='2027-01-15T08:00:01Z'
+        rollout=b'{}\n'+json.dumps(start).encode()+b'\n'+json.dumps(item).encode()+b'\n'
+        assert anchor(io.BytesIO(rollout),len(rollout),'thread') == start
+        print(json.dumps([count,end,item]))
+        """#)
+        let rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [[String: Any]])
+        let payloads = rows.compactMap { $0["payload"] as? [String: Any] }
+        let info = try XCTUnwrap(payloads.first?["info"] as? [String: Any])
+        XCTAssertEqual(info["model_context_window"] as? Int, 112_000)
+        XCTAssertEqual(info["last_token_usage"] as? [String: Int], ["total_tokens": 76_000, "output_tokens": 22])
+        XCTAssertEqual(payloads[1].count, 0)
+        XCTAssertEqual(payloads[2]["item"] as? [String: String], ["type": "ContextCompaction"])
+        XCTAssertEqual(payloads[2]["started_at_ms"] as? Int, 1_800_000_000_000)
+        XCTAssertFalse(output.contains("fixture"))
     }
 
     private func python(_ script: String) throws -> String {

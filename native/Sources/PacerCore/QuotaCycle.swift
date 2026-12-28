@@ -28,10 +28,31 @@ public struct QuotaCycleHistory: Codable, Equatable, Sendable {
     public private(set) var cycles: [QuotaCycle] = []
     public private(set) var accountScope: String?
     public private(set) var lastCapturedAt: Date?
-    private var retention: TimeInterval { 7 * 86400 }
+    public private(set) var knownRingWindows: [CompactRingWindow]?
+    private static let retention: TimeInterval = 7 * 86400
+
+    /// Derived from one history value, outside its Codable and equality state.
+    /// Decoded histories may still contain empty cycles or unsorted points.
+    package struct PruningSchedule: Sendable {
+        fileprivate let reset: Date?
+        fileprivate let point: Date?
+        fileprivate let hasEmptyCycle: Bool
+
+        package func isDue(at now: Date) -> Bool {
+            if hasEmptyCycle || reset.map({ $0 <= now }) == true { return true }
+            // Use prune's subtraction and strict boundary even at fractional dates.
+            return point.map { $0 < now.addingTimeInterval(-QuotaCycleHistory.retention) } ?? false
+        }
+    }
+    package var pruningSchedule: PruningSchedule {
+        PruningSchedule(reset: cycles.lazy.map(\.resetsAt).min(),
+            point: cycles.lazy.flatMap(\.points).map(\.timestamp).min(),
+            hasEmptyCycle: cycles.contains { $0.points.isEmpty })
+    }
+
     public init() {}
     public mutating func prune(at now: Date) {
-        let oldest = now.addingTimeInterval(-retention)
+        let oldest = now.addingTimeInterval(-Self.retention)
         for index in cycles.indices { cycles[index].points.removeAll { $0.timestamp < oldest } }
         cycles.removeAll { $0.resetsAt <= now || $0.points.isEmpty }
     }
@@ -62,22 +83,27 @@ public struct QuotaCycleHistory: Codable, Equatable, Sendable {
         }
     }
 
-    public mutating func record(_ snapshot: QuotaSnapshot) {
+    public mutating func record(_ snapshot: QuotaSnapshot, preservingMissingSeries: Bool = false) {
         guard let scope = snapshot.accountScope else { return }
-        if scope != accountScope { cycles.removeAll(); lastCapturedAt = nil; accountScope = scope }
+        if scope != accountScope { cycles.removeAll(); knownRingWindows = nil; lastCapturedAt = nil; accountScope = scope }
         guard snapshot.capturedAt >= (lastCapturedAt ?? .distantPast) else { return }
+        let reported = CompactRingWindow.reported(snapshot).map(\.0)
+        let previous = (knownRingWindows ?? []).filter { old in
+            !reported.contains { $0.bucket == old.bucket && $0.measure == old.measure }
+        }
+        knownRingWindows = reported + previous
         lastCapturedAt = snapshot.capturedAt
         prune(at: snapshot.capturedAt)
-        let oldest = snapshot.capturedAt.addingTimeInterval(-retention)
+        let oldest = snapshot.capturedAt.addingTimeInterval(-Self.retention)
         let weekly = snapshot.buckets.flatMap { bucket in
             bucket.windows.filter { $0.durationMinutes == 10080 }.map { (bucket, $0) }
         }
         let ids = Set(weekly.map { $0.1.id })
-        cycles.removeAll { !ids.contains($0.id) || $0.resetsAt <= oldest }
+        cycles.removeAll { (!preservingMissingSeries && !ids.contains($0.id)) || $0.resetsAt <= oldest }
         for (bucket, window) in weekly {
             guard let reset = window.resetsAt, reset > snapshot.capturedAt,
                   let remaining = window.remainingPercent else { continue }
-            let start = reset.addingTimeInterval(-retention)
+            let start = reset.addingTimeInterval(-Self.retention)
             let existing = cycles.firstIndex { $0.id == window.id }
             // Deadline changes identify a new window, including an early manual reset.
             // Small server timestamp corrections do not repeatedly erase a curve.
@@ -101,7 +127,7 @@ public struct QuotaCycleHistory: Codable, Equatable, Sendable {
     public func currentCycle(for window: QuotaWindow?, at now: Date) -> QuotaCycle? {
         guard let window, window.durationMinutes == 10080, let reset = window.resetsAt else { return nil }
         return cycles.first { $0.id == window.id && abs($0.resetsAt.timeIntervalSince(reset)) <= 60 &&
-            now.timeIntervalSince($0.startedAt) <= retention && !$0.points.isEmpty }
+            now.timeIntervalSince($0.startedAt) <= Self.retention && !$0.points.isEmpty }
     }
 }
 
@@ -111,6 +137,7 @@ public actor QuotaHistoryStore {
         let home: URL
         let snapshot: QuotaSnapshot
         let history: QuotaCycleHistory
+        var requiresAccount = false
     }
     private var pending: Pending?
     private var lastWritten: Pending?
@@ -121,6 +148,24 @@ public actor QuotaHistoryStore {
     deinit { scheduledFlush?.cancel() }
     public func restore(home: URL, accountScope: String, now: Date = Date()) -> (QuotaSnapshot, QuotaCycleHistory)? {
         cache.load(home: home, accountScope: accountScope, now: now)
+    }
+    /// The newest saved reading for a source that cannot name its account
+    /// right now, such as a local app that is not running.
+    public func restoreLatest(home: URL, now: Date = Date()) -> (QuotaSnapshot, QuotaCycleHistory)? {
+        if pending?.home.standardizedFileURL == home.standardizedFileURL, pending?.requiresAccount == true { return nil }
+        return cache.loadLatest(home: home, now: now)
+    }
+    /// Commit the latest curve on sign-out. Only an identified account may restore it afterwards.
+    func requireAccountForRestore(home: URL, now: Date) -> Bool {
+        if pending?.home.standardizedFileURL == home.standardizedFileURL {
+            pending?.requiresAccount = true
+            return flush(at: now)
+        }
+        do {
+            try cache.requireAccountForRestore(home: home)
+            if lastWritten?.home.standardizedFileURL == home.standardizedFileURL { lastWritten = nil }
+            return true
+        } catch { return false }
     }
     public func save(home: URL, snapshot: QuotaSnapshot, history: QuotaCycleHistory,
                      now: Date = Date()) -> Bool {
@@ -149,8 +194,8 @@ public actor QuotaHistoryStore {
         scheduledFlush?.cancel(); scheduledFlush = nil
         guard let value = pending else { return true }
         do {
-            try cache.save(home: value.home, snapshot: value.snapshot, history: value.history)
-            lastWritten = value; lastWriteAt = now; pending = nil
+            try cache.save(home: value.home, snapshot: value.snapshot, history: value.history, requiresAccount: value.requiresAccount)
+            lastWritten = value.requiresAccount ? nil : value; lastWriteAt = now; pending = nil
             return true
         } catch { return false }
     }
@@ -171,15 +216,23 @@ public struct QuotaCycleCache: Sendable {
         let version: Int
         let snapshot: QuotaSnapshot
         let history: QuotaCycleHistory
+        var requiresAccount: Bool?
     }
     public init(directory: URL, files: (any PlatformFileSystem)? = nil) { self.directory = directory; self.files = files }
 
     public func load(home: URL, accountScope: String, now: Date = Date()) -> (QuotaSnapshot, QuotaCycleHistory)? {
+        load(home: home, now: now) { $0.snapshot.accountScope == accountScope }
+    }
+    /// The saved reading whatever its account, as long as it names one.
+    public func loadLatest(home: URL, now: Date = Date()) -> (QuotaSnapshot, QuotaCycleHistory)? {
+        load(home: home, now: now) { $0.snapshot.accountScope != nil && $0.requiresAccount != true }
+    }
+    private func load(home: URL, now: Date, accepts: (Envelope) -> Bool) -> (QuotaSnapshot, QuotaCycleHistory)? {
         let file = location(home)
         guard let data = read(file), let value = try? JSONDecoder().decode(Envelope.self, from: data),
               files == nil || recognized(value),
-              value.version == 1, value.snapshot.accountScope == accountScope,
-              value.history.accountScope == accountScope,
+              value.version == 1, accepts(value),
+              value.history.accountScope == value.snapshot.accountScope,
               now.timeIntervalSince(value.snapshot.capturedAt) >= -60,
               now.timeIntervalSince(value.snapshot.capturedAt) <= 7 * 86400 else { return nil }
         var history = value.history
@@ -188,24 +241,38 @@ public struct QuotaCycleCache: Sendable {
         return (value.snapshot, history)
     }
 
-    public func save(home: URL, snapshot: QuotaSnapshot, history: QuotaCycleHistory) throws {
+    fileprivate func requireAccountForRestore(home: URL) throws {
+        let file = location(home)
+        guard exists(file) else { return }
+        var envelope = try existingEnvelope(file)
+        guard envelope.requiresAccount != true else { return }
+        envelope.requiresAccount = true
+        try write(envelope, to: file)
+    }
+
+    public func save(home: URL, snapshot: QuotaSnapshot, history: QuotaCycleHistory, requiresAccount: Bool = false) throws {
         guard snapshot.accountScope != nil else { return }
+        let file = location(home)
+        if files != nil, exists(file) { _ = try existingEnvelope(file) }
+        try write(Envelope(version: 1, snapshot: snapshot, history: history, requiresAccount: requiresAccount ? true : nil), to: file)
+    }
+    private func exists(_ file: URL) -> Bool {
+        files?.metadata(file) != nil || FileManager.default.fileExists(atPath: file.path)
+    }
+    private func existingEnvelope(_ file: URL) throws -> Envelope {
+        guard let data = read(file), let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
+              recognized(envelope) else { throw CacheError.unavailable }
+        return envelope
+    }
+    private func write(_ envelope: Envelope, to file: URL) throws {
+        let data = try JSONEncoder().encode(envelope)
+        guard data.count <= 3 * 1024 * 1024 else { throw CacheError.oversized }
         if let files {
-            let file = location(home)
-            if files.metadata(file) != nil || FileManager.default.fileExists(atPath: file.path) {
-                guard let data = read(file), let existing = try? JSONDecoder().decode(Envelope.self, from: data),
-                      recognized(existing) else { throw CacheError.unavailable }
-            }
-            let data = try JSONEncoder().encode(Envelope(version: 1, snapshot: snapshot, history: history))
-            guard data.count <= 3 * 1024 * 1024 else { throw CacheError.oversized }
             guard files.replace(file, with: data) else { throw CacheError.unavailable }
             return
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
-        let data = try JSONEncoder().encode(Envelope(version: 1, snapshot: snapshot, history: history))
-        guard data.count <= 3 * 1024 * 1024 else { throw CacheError.oversized }
-        let file = location(home)
         try data.write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }

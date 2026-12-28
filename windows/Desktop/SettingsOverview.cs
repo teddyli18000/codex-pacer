@@ -43,13 +43,9 @@ internal sealed partial class SettingsWindow
         return snapshot?.QuotaDashboard?.Providers.Select(value => value.Provider).ToArray() ?? [];
     }
 
-    private static int RemoteProblems(EngineSnapshot snapshot)
-    {
-        if (snapshot.Connections is not { } page) return 0;
-        int sources = page.Sources.Count(value => value.Module.Tone == "warning");
-        int hosts = page.Hosts.Count(host => host.Modules.Any(value => value.Tone == "warning"));
-        return Math.Max(sources, hosts);
-    }
+    /// Remote's problems are its hosts': each module's own tasks show on its page.
+    private static int RemoteProblems(EngineSnapshot snapshot) =>
+        snapshot.Connections is { } page ? page.Hosts.Count(host => host.Modules.Any(value => value.Tone == "warning")) : 0;
 
     /// What needs the user, with the one action that fixes it. The sidebar's
     /// amber dots and Overview's card read the same list, as on the Mac.
@@ -58,25 +54,36 @@ internal sealed partial class SettingsWindow
         var items = new List<AttentionItem>(); var snapshot = engine?.LatestSnapshot;
         if (snapshot == null || engine == null || providerConnectionClosed || engine.IsConnectionClosed) return items;
         var enabled = EnabledProviders();
+        // Each module whose task monitoring needs the user, in the words of its page's first row.
+        foreach (var module in snapshot.Modules ?? [])
+        {
+            if (!module.Enabled || snapshot.Demo || module.Monitoring is not { Tone: "attention" } monitoring) continue;
+            string provider = module.Provider;
+            string detail = monitoring.Detail ?? (provider == "codex" && monitoring.State == "notFound" ? sidebarCodexReport?.ExecutableIssue : null) ?? "";
+            items.Add(new(provider, PaneTitle(provider) + " · " + monitoring.Text, detail, ui.Text("main.overview.open"), () => NavigateAsync(provider)));
+        }
+        // Codex signs in in Codex; its page says how.
+        if (enabled.Contains("codex") && !snapshot.Demo && snapshot.Modules?.FirstOrDefault(value => value.Provider == "codex")?.Account is { State: "signedOut" } account
+            && !items.Any(value => value.Id == "codex"))
+            items.Add(new("codex", "Codex · " + account.Text, account.Detail ?? "", ui.Text("main.overview.open"), () => NavigateAsync("codex")));
         if (enabled.Contains("claude"))
         {
-            string? key = snapshot.ClaudeSetup?.State == "failed" && !snapshot.Demo ? "provider.state.failed"
-                : snapshot.ClaudeConnection?.State == "workspaceNeeded" ? "claude.account.workspace_needed"
+            string? key = snapshot.ClaudeConnection?.State == "workspaceNeeded" ? "claude.account.workspace_needed"
                 : snapshot.ClaudeConnection?.State == "signedOut" ? "claude.account.signed_out" : null;
-            if (key != null)
+            if (key != null && !items.Any(value => value.Id == "claude"))
                 items.Add(new("claude", "Claude · " + ui.Text(key), ui.Text("main.attention.quota_waits"),
-                    ui.Text(key == "provider.state.failed" ? "connections.retry" : key == "claude.account.workspace_needed" ? "claude.quota.choose_workspace" : "claude.quota.connect"),
-                    key == "provider.state.failed" ? () => engine.SendAsync("retryClaudeSetup") : () => GuideProviderActionAsync("claude")));
+                    ui.Text(key == "claude.account.workspace_needed" ? "claude.quota.choose_workspace" : "claude.quota.connect"),
+                    () => GuideProviderActionAsync("claude")));
         }
-        if (enabled.Contains("codex") && sidebarCodexReport is { SelectedExecutable: null })
-            items.Add(new("codex", "Codex CLI · " + ui.Text("provider.state.not_found"), ui.Text("main.attention.codex_cli"), ui.Text("main.overview.open"), () => NavigateAsync("codex")));
         // A module whose app must still trust Pacer's progress tool, or that lost it.
         foreach (var module in snapshot.Modules ?? [])
         {
-            if (!module.Enabled || !HarnessPane(module.Provider) || module.ProgressGuide is not { Attention: true, Summary: string summary } guide) continue;
+            // One line per module: its task monitoring or account comes first.
+            if (!module.Enabled || !HarnessPane(module.Provider) || module.ProgressGuide is not { Attention: true, Summary: string summary } guide
+                || items.Any(value => value.Id == module.Provider)) continue;
             string detail = guide.Steps.FirstOrDefault(step => step.State == "current")?.Title ?? guide.Line ?? "";
             string provider = module.Provider;
-            items.Add(new(provider, PaneTitle(provider) + " · " + summary, detail, ui.Text("main.overview.open"), () => NavigateAsync(provider)));
+            items.Add(new(provider, module.ProgressAttentionTitle(summary), detail, ui.Text("main.overview.open"), () => NavigateAsync(provider)));
         }
         int problems = RemoteProblems(snapshot);
         if (problems > 0)
@@ -147,7 +154,7 @@ internal sealed partial class SettingsWindow
         AutomationProperties.SetName(overviewSubtitle, overviewSubtitle.Text);
         var attention = AttentionItems();
         string? update = updater?.CurrentOffer?.Version;
-        string key = JsonSerializer.Serialize(new { snapshot?.Presentation, snapshot?.QuotaDashboard, snapshot?.Wallet, snapshot?.Modules, snapshot?.ActivityLinks,
+        string key = JsonSerializer.Serialize(new { snapshot?.Presentation, snapshot?.CodexHooks, snapshot?.QuotaDashboard, snapshot?.Wallet, snapshot?.Modules, snapshot?.ActivityLinks,
             credits = snapshot?.AccountCredits, creditsState = harnessAccounts?.All.Select(account => account.Provider + account.State + account.Busy),
             attention = attention.Select(value => value.Title + value.Detail + value.Action), update, dismissedUpdate, downloading = inlineDownload != null, session.Current.ExpandedQuotaStyle, session.Current.AccentColor, closed,
             checkFailed = CheckFailureBannerShown(update) });
@@ -156,9 +163,16 @@ internal sealed partial class SettingsWindow
         editors.RemoveAll(editor => editor.IsDescendantOf(overviewBody));
         foreach (UIElement child in overviewBody.Children) PageAccessibility.Retire(child);
         overviewBody.Children.Clear();
+        codexCompactionHint = null;
         if (update != null && (update != (dismissedUpdate ?? updater?.DismissedBanner) || inlineDownload != null)) overviewBody.Children.Add(UpdateBanner(update));
         else if (CheckFailureBannerShown(update)) overviewBody.Children.Add(CheckFailureBanner());
         if (attention.Count > 0) overviewBody.Children.Add(AttentionCard(attention));
+        if (!closed && CodexCompactionHint.Shows(snapshot?.CodexHooks))
+        {
+            // A card of its own, as the Mac's Overview shows it.
+            var hint = CompactionHint(); hint.Margin = new Thickness(14, 11, 14, 11); hint.Update(snapshot?.CodexHooks);
+            overviewBody.Children.Add(Card(hint));
+        }
         var enabled = closed ? [] : EnabledProviders();
         var harnesses = closed ? [] : (snapshot?.Modules ?? []).Where(module => module.Enabled && HarnessPane(module.Provider)).Select(module => module.Provider);
         var services = enabled.Concat(harnesses).ToArray();
@@ -340,7 +354,7 @@ internal sealed partial class SettingsWindow
         // pace tick and dial, but not its block order or which blocks show.
         var panel = snapshot.ExpandedPanel;
         var choices = panel?.Options ?? PanelOptions.Default;
-        if (HarnessPane(provider) && HarnessModule(provider) is { } module)
+        if (HarnessPane(provider) && HarnessModule(provider) is { Balance: not "quotaWindows" } module)
         {
             if (module.ReportsAccountCredits == true)
                 content.Children.Add(HarnessAccountCard.Build(ui, provider, harnessAccounts?[provider],
@@ -348,7 +362,8 @@ internal sealed partial class SettingsWindow
                     classic: session.Current.ExpandedQuotaStyle == "classic", details: choices.QuotaDetails,
                     openSettings: () => _ = NavigateAsync(provider)));
             // Like the other services, the card shows its balance; local task state appears only when it needs a look.
-            var (status, _, _) = HarnessStatus(module);
+            // In the words of its page's Task Monitoring row.
+            string status = module.Monitoring?.Text ?? HarnessStatus(module).Status;
             if (module.ReportsAccountCredits != true || module.Status != "ready")
                 content.Children.Add(new TextBlock { Text = status, FontSize = 12, Foreground = PacerPalette.Secondary, TextWrapping = TextWrapping.Wrap });
         }
@@ -359,6 +374,7 @@ internal sealed partial class SettingsWindow
             var help = snapshot.Sources.FirstOrDefault(source => source.Provider == provider && source.Transport == "app-server")?.Reason;
             FrameworkElement? status = reading.Status is { State: not "hidden" } connection
                 ? new QuotaConnectionView(provider, connection, ui, () => engine!.SendAsync("retryQuota", new { provider }), () => _ = NavigateAsync(provider)) : null;
+            status = QuotaConnectionView.WithGroup(reading, status);
             var gauge = panel?.Gauge(provider);
             FrameworkElement view = session.Current.ExpandedQuotaStyle == "classic" || !choices.QuotaDetails
                 ? new QuotaCell(provider, raw, snapshot.Wallet, help, reading, status, gauge, choices.PaceTick) { HorizontalAlignment = HorizontalAlignment.Left }
@@ -410,7 +426,7 @@ internal sealed partial class SettingsWindow
         foreach (var value in rows.Take(8))
         {
             if (index++ > 0) content.Children.Add(new Border { Height = 1, Margin = new Thickness(9, 4, 9, 4), Background = PacerPalette.Overlay(15) });
-            var row = new TaskRow(value) { Language = Language, Height = 54 };
+            var row = new TaskRow(value, ui: ui) { Language = Language, Height = 54 };
             var state = (TaskRowState)row.DataContext;
             if (surfaceWindow?.CanOpenFromWindow(value) == true)
             {
@@ -436,7 +452,7 @@ internal sealed partial class SettingsWindow
         var snapshot = engine?.LatestSnapshot;
         bool closed = providerConnectionClosed || engine?.IsConnectionClosed != false;
         var enabled = closed ? [] : EnabledProviders();
-        var quota = enabled.Where(value => value is "codex" or "claude").ToArray();
+        var quota = closed ? [] : (snapshot?.QuotaDashboard?.Providers ?? []).Where(value => value.Provider != "deepseek").Select(value => value.Provider).ToArray();
         string? provider = historyProvider != null && quota.Contains(historyProvider) ? historyProvider : quota.FirstOrDefault();
         var history = provider == null ? null : snapshot?.QuotaDashboard?.Providers.FirstOrDefault(value => value.Provider == provider)?.History;
         var week = enabled.Contains("deepseek") ? snapshot?.Wallet?.Solo?.Week : null;
@@ -470,15 +486,23 @@ internal sealed partial class SettingsWindow
                 var card = IslandCard(content, new Thickness(18, 16, 18, 16)); Identify(card, "settings.history." + module.Provider, title);
                 historyBody.Children.Add(card);
             }
-            if (enabled.Length == 0 && credits.Length == 0)
+            if (enabled.Length == 0 && quota.Length == 0 && credits.Length == 0)
             {
                 var none = Label(closed ? ui.Text("windows.connection.closed") : ui.Text("provider.none_enabled")); none.TextWrapping = TextWrapping.Wrap; none.Margin = new Thickness(0, 12, 0, 12);
                 historyBody.Children.Add(Card(Row(none, new Border())));
             }
         }
         if (closed) historyView?.ShowUnavailable(ui.Text("windows.connection.closed"));
-        else historyView?.Update(history);
+        else historyView?.Update(history, snapshot?.QuotaDashboard?.Providers.FirstOrDefault(value => value.Provider == provider)?.GroupWeeks);
         historyView?.SetInteractionEnabled(!closed && !busy && !session.RequiresRestart);
+    }
+
+    /// The island's reset capsule: Codex's History with the deadlines showing.
+    internal async Task ShowResetExpiriesAsync()
+    {
+        historyProvider = "codex";
+        await NavigateAsync("history");
+        RefreshHistory(); historyView?.ShowExpiries();
     }
 
     private QuotaHistoryView? historyView;
@@ -505,7 +529,7 @@ internal sealed partial class SettingsWindow
             Grid.SetColumn(chips, 1); header.Children.Add(chips);
         }
         content.Children.Add(header);
-        historyView = new QuotaHistoryView(ui, provider == "claude" ? PacerPalette.Claude : PacerPalette.Codex, async () =>
+        historyView = new QuotaHistoryView(ui, PacerPalette.Provider(provider), async () =>
         { await sourceReady; if (!sourceClosed && engine != null) await engine.SendAsync("retryQuota", new { provider }); }, 0);
         content.Children.Add(historyView);
         var card = new Border { CornerRadius = new CornerRadius(14), BorderThickness = new Thickness(1), Padding = new Thickness(18, 16, 18, 16), Margin = new Thickness(0, 0, 0, 22), Child = content };

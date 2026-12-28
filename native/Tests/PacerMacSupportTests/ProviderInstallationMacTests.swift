@@ -53,6 +53,26 @@ final class ProviderInstallationMacTests: XCTestCase {
         try Data().write(to: standard.appendingPathComponent(workbuddy.dataFile))
         XCTAssertTrue(ProviderInstallationDetection.detect(userHome: home, environment: [:], applicationURLs: noApps,
             systemBinDirectories: []).isInstalled(.workbuddy))
+        XCTAssertFalse(managed.isInstalled(.antigravity))
+        // agy alone counts too: its command, or its own data folder.
+        let agy = bin.appendingPathComponent("agy")
+        try Data("#!/bin/sh\nexit 99\n".utf8).write(to: agy)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: agy.path)
+        XCTAssertTrue(ProviderInstallationDetection.detect(userHome: home, environment: [:], applicationURLs: noApps,
+            systemBinDirectories: []).isInstalled(.antigravity))
+        try FileManager.default.removeItem(at: agy)
+        let agyData = try XCTUnwrap(AntigravityHarness.definition.defaultCLIHome(userHome: home))
+        try FileManager.default.createDirectory(at: agyData, withIntermediateDirectories: true)
+        XCTAssertTrue(ProviderInstallationDetection.detect(userHome: home, environment: [:], applicationURLs: noApps,
+            systemBinDirectories: []).isInstalled(.antigravity))
+        try FileManager.default.removeItem(at: agyData)
+        // A fresh Antigravity profile is discoverable before its summaries database exists.
+        let antigravity = AntigravityHarness.definition.defaultHome(userHome: home)
+        XCTAssertFalse(ProviderInstallationDetection.detect(userHome: home, environment: [:], applicationURLs: noApps,
+            systemBinDirectories: []).isInstalled(.antigravity))
+        try FileManager.default.createDirectory(at: antigravity, withIntermediateDirectories: true)
+        XCTAssertTrue(ProviderInstallationDetection.detect(userHome: home, environment: [:], applicationURLs: noApps,
+            systemBinDirectories: []).isInstalled(.antigravity))
         let modules = ProviderModules()
         XCTAssertEqual(modules.enabledProviders(detection: .init(codexInstalled: true, claudeInstalled: false, deepseekInstalled: true)),
             [.codex, .deepseek], "Each detected module turns on by itself")

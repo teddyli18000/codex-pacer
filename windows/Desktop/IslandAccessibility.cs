@@ -29,9 +29,14 @@ public partial class IslandWindow
         var state = appearance.Current; DesktopAppearance.Apply(this, state);
         if (!AnimationsEnabled) FinishPageTransition();
         UpdateCompactBar();
-        RefreshRowMotion();
-        if (rendering) OnRenderFrame(this, EventArgs.Empty);
+        if (!InTaskbarMode || TaskbarPanelSettled) RefreshRowMotion();
+        if (rendering)
+        {
+            if (ShowingAlert || lastFrame.Alert.HasAlert || ShowsHiddenIsland || lastFrame.Hidden > 0 || reducedHandleTransition) Relayout();
+            OnRenderFrame(this, EventArgs.Empty);
+        }
         RefreshSurface(); semanticPaint.Apply(state);
+        if (InTaskbarMode) ApplyTaskbarVisual();
     }
     private void RefreshRowMotion()
     { foreach (var row in TaskRowsIn(TaskPages)) { row.SetAnimations(DecorationsAnimate); row.ApplyAppearance(); } }
@@ -39,10 +44,11 @@ public partial class IslandWindow
     {
         appearance.Changed -= AppearanceChanged; semanticPaint.Dispose(); if (ownsAppearance) appearance.Dispose();
     }
-    private void OnMainAction(object sender, RoutedEventArgs args) { if (IsVisible && !presentationStopped) { SetPinned(!pinned); SetExpanded(true); } }
+    private void OnMainAction(object sender, RoutedEventArgs args) { if (IsVisible && !presentationStopped) BarClicked(); }
     private void UpdateMainAction()
     {
-        string name = ui.Text(pinned ? "common.unpin" : "common.pin");
+        string name = compactPreferences.IslandExpandMode == "click" ? ui.Text(expanded ? "island.collapse" : "island.expand")
+            : ui.Text(pinned ? "common.unpin" : "common.pin");
         foreach (var button in new[] { HeaderAction, StripAction }) { SetButtonName(button, name, tooltip: false); AutomationProperties.SetAutomationId(button, button == HeaderAction ? "island.main.row" : "island.main.strip"); }
     }
     private void FinishPageTransition()

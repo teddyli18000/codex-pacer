@@ -138,7 +138,10 @@ final class DeepSeekIslandTests: XCTestCase {
         XCTAssertEqual(model.deepseekBalance?.total, 8.4)
         XCTAssertNil(model.deepseekBalanceError)
         XCTAssertEqual(model.deepseekWallet.state, .low)
-        XCTAssertEqual(model.compactStripWalletText, "¥8.4")
+        let item = try XCTUnwrap(model.compactLayout.quotaItems.first)
+        let figure = model.compactPresentation().item(item.rawValue)?.entries.first
+        XCTAssertEqual(figure?.stripText, "8.4")
+        XCTAssertEqual(figure?.stripUnit, "¥")
 
         reply = .failure(.invalidKey)
         model.refreshDeepSeekBalance(force: true); await settle()
@@ -217,33 +220,48 @@ final class DeepSeekIslandTests: XCTestCase {
         XCTAssertEqual(notice?.category, DeepSeekBalanceAttention.spikeCategory, "A spike offers Open Harness and Not for an Hour")
     }
 
-    func testRingsFollowTheModulesAndDeepSeekJoinsOnlyWithABudget() async throws {
-        let (defaults, _) = try defaults(ProviderModules(codexMode: .enabled, claudeMode: .disabled, deepseekMode: .enabled))
+    func testDeepSeekRingUsesTheSavedBudgetPeriodAndKeepsTheBalanceNumber() async throws {
+        let (defaults, domain) = try defaults(ProviderModules(codexMode: .enabled, claudeMode: .disabled, deepseekMode: .enabled))
+        defer { removeTestDefaults(domain) }
         let model = IslandModel(demo: true, defaults: defaults, installation: ProviderInstallationDetection(codexInstalled: false, claudeInstalled: false))
         model.deepseekUsage = DeepSeekLocalUsage(); model.deepseekHistory = DeepSeekBalanceHistory()
-        XCTAssertEqual(model.compactRingProviders, [.codex], "Without a budget DeepSeek has no ring")
-        XCTAssertEqual(model.compactQuotaText(.deepseek), "¥86", "Its value is then the balance")
+        let id = try XCTUnwrap(model.compactLayout.quotaItems.first?.rawValue)
+        func item() -> CompactBarPresentation.Component? { model.compactPresentation().item(id) }
+        XCTAssertEqual(item()?.quota?.rings.map(\.provider), [.codex], "Without a budget DeepSeek has no ring")
+        XCTAssertEqual(item()?.entries.last?.text, "¥86")
         defaults.set(15.0, forKey: IslandModel.deepseekDailyBudgetKey)
-        XCTAssertEqual(model.compactRingProviders, [.codex], "An amount alone does nothing in balance mode")
+        XCTAssertEqual(item()?.quota?.rings.map(\.provider), [.codex], "An amount alone does nothing in balance mode")
         XCTAssertFalse(model.deepseekShowsBudgetDial)
         defaults.set("budget", forKey: IslandModel.deepseekModeKey)
-        XCTAssertEqual(model.compactRingProviders, [.codex, .deepseek], "DeepSeek takes the free inner ring")
-        XCTAssertEqual(model.compactQuotaText(.deepseek), "¥15", "The value follows the ring: the budget left")
+        XCTAssertEqual(item()?.quota?.rings.map(\.provider), [.codex, .deepseek])
+        XCTAssertEqual(model.compactBarSnapshot().context.wallet?.budgetWindow?.id, "deepseek-day")
+        XCTAssertEqual(item()?.entries.last?.text, "¥86")
         XCTAssertTrue(model.deepseekShowsBudgetDial, "Budget mode shows the budget dial")
-        defaults.set("deepseek", forKey: QuotaRingSlot.outer.defaultsKey)
-        defaults.set("none", forKey: QuotaRingSlot.inner.defaultsKey)
-        XCTAssertEqual(model.compactRingProviders, [.deepseek])
-        defaults.set("claude", forKey: QuotaRingSlot.inner.defaultsKey)
-        XCTAssertEqual(model.compactRingProviders, [.deepseek], "A disabled module's ring is skipped")
-        XCTAssertFalse(model.compactGaugeShowsPriceClock)
-        defaults.removeObject(forKey: QuotaRingSlot.outer.defaultsKey); defaults.removeObject(forKey: QuotaRingSlot.inner.defaultsKey)
+
+        defaults.set(40.0, forKey: IslandModel.deepseekWeeklyBudgetKey)
+        defaults.set("week", forKey: IslandModel.deepseekRingPeriodKey)
+        XCTAssertEqual(model.compactBarSnapshot().context.wallet?.budgetWindow?.id, "deepseek-week")
+        let week = try XCTUnwrap(model.deepseekWallet.weekly?.window)
+        XCTAssertEqual(item()?.quota?.rings.last?.time, week.remainingTimePercent(at: model.now).map { $0 / 100 })
+        DeepSeekBudgetSettings.load(from: defaults).save(to: defaults)
+        XCTAssertEqual(defaults.string(forKey: IslandModel.deepseekRingPeriodKey), "week")
+        defaults.removeObject(forKey: IslandModel.deepseekRingPeriodKey)
+        defaults.removeObject(forKey: IslandModel.deepseekDailyBudgetKey)
+        XCTAssertEqual(model.compactBarSnapshot().context.wallet?.budgetWindow?.id, "deepseek-week")
+        XCTAssertEqual(item()?.quota?.rings.last?.provider, .deepseek)
+        XCTAssertEqual(item()?.entries.last?.text, "¥86")
+        let saved = model.compactLayout
+        model.saveCompactConfiguration(saved)
         var modules = ProviderModules.load(from: defaults)
         modules.setMode(.disabled, for: .codex); modules.save(to: defaults)
         model.applySettings(sourceChanged: false)
-        XCTAssertEqual(model.enabledProviders, [.deepseek])
-        XCTAssertTrue(model.compactRingProviders.isEmpty, "DeepSeek alone keeps the price clock until a ring is chosen")
-        XCTAssertTrue(model.compactGaugeShowsPriceClock)
-        XCTAssertEqual(model.compactQuotaText(.deepseek), "¥86")
+        XCTAssertEqual(item()?.quota?.rings.map(\.provider), [.deepseek])
+        XCTAssertEqual(item()?.entries.map(\.text), ["¥86"])
+        XCTAssertEqual(model.compactLayout, saved)
+        modules.setMode(.disabled, for: .deepseek); modules.save(to: defaults)
+        model.applySettings(sourceChanged: false)
+        XCTAssertFalse(item()?.visible == true)
+        XCTAssertTrue(model.compactPresentation().editorTrailing.contains(id))
         await model.shutdown()
     }
 
@@ -337,6 +355,30 @@ final class DeepSeekIslandTests: XCTestCase {
         model.applyDeepSeekBalanceSource()
         await waitUntil { !model.deepseekRefreshing }
         XCTAssertEqual(model.deepseekWallet.elsewhereToday, 50, accuracy: 1e-9, "Matching billing restores the saved history even when offline")
+        await model.shutdown()
+    }
+
+    func testUnresolvedAutomaticBillingSignsInAndReadsThroughTheWeb() async throws {
+        // #308: Settings promised web sign-in, yet a successful sign-in never read the balance.
+        let (model, _) = try balanceModel(source: .automatic)
+        var webReads = 0, apiReads = 0
+        model.deepseekBalanceReads.web = {
+            webReads += 1
+            return .init(total: 120, capturedAt: Date(), source: .web, sessionFingerprint: String(repeating: "1", count: 64))
+        }
+        model.deepseekBalanceReads.api = { _ in
+            apiReads += 1
+            return .init(total: 80, capturedAt: Date(), source: .apiKey)
+        }
+        model.receiveDeepSeekUpdate([], statuses: [:], requests: [], usage: .init(provider: "third-party-channel"))
+        XCTAssertNil(model.deepseekBalanceMode, "Harness's billing is still unknown")
+        model.completeDeepSeekSignIn(newSession: true)
+        await waitUntil { model.deepseekBalance?.total == 120 && !model.deepseekRefreshing }
+        XCTAssertGreaterThanOrEqual(webReads, 1)
+        XCTAssertEqual(apiReads, 0, "An unknown billing mode never sends the pasted key")
+        XCTAssertNil(model.deepseekBalanceError)
+        XCTAssertFalse(model.deepseekConnectionNeeded)
+        XCTAssertNil(model.deepseekBalanceMode, "The wallet history stays unbound until Harness's billing is known")
         await model.shutdown()
     }
 

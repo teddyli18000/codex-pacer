@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -31,6 +33,9 @@ internal sealed partial class SettingsWindow
     /// One row: a title with an optional ⓘ, an optional line under it, then the
     /// row's own control at its end. The ⓘ opens the explanation under the row.
     private Grid InfoRow(string title, UIElement? trailing, string? info = null, TextBlock? detail = null, string? id = null, double minHeight = 44)
+        => InfoRow(ui, title, trailing, info, detail, id, minHeight);
+
+    internal static Grid InfoRow(UiText ui, string title, UIElement? trailing, string? info = null, TextBlock? detail = null, string? id = null, double minHeight = 44)
     {
         var row = new Grid { Margin = new Thickness(14, 0, 14, 0) };
         row.ColumnDefinitions.Add(new ColumnDefinition()); row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -48,13 +53,106 @@ internal sealed partial class SettingsWindow
         if (info != null)
         {
             var box = InfoBox(info); Grid.SetRow(box, 1); Grid.SetColumnSpan(box, 2); row.Children.Add(box);
-            heading.Children.Add(InfoButton(title, box, id));
+            heading.Children.Add(InfoButton(ui, title, box, id));
             if (trailing != null) AutomationProperties.SetHelpText(trailing, info);
         }
         return row;
     }
 
-    private Border InfoBox(string text)
+    private Border SegmentChoices(string id, string titleKey, Dictionary<string, RadioButton> group,
+        (string Value, string Key)[] options, Func<string, Task> edit, bool literal = false, bool count = false)
+        => SegmentChoices(ui, editors, () => !synchronizing && !busy, id, titleKey, group, options, edit, literal, count);
+
+    internal static Border SegmentChoices(UiText ui, List<FrameworkElement> editors, Func<bool> canEdit, string id, string titleKey,
+        Dictionary<string, RadioButton> group, (string Value, string Key)[] options, Func<string, Task> edit, bool literal = false, bool count = false)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        foreach (var (value, key) in options)
+        {
+            string text = count ? ui.Text("main.panel.spend_count").Replace("%ld", key, StringComparison.Ordinal) : literal ? key : ui.Text(key);
+            var choice = new RadioButton { GroupName = id, Content = text };
+            choice.SetResourceReference(StyleProperty, "SettingsSegmentChoice");
+            Identify(choice, id + "." + value, text); editors.Add(choice); group[value] = choice; row.Children.Add(choice);
+            choice.Checked += async (_, _) =>
+            {
+                if (!canEdit() || !choice.IsVisible || !choice.IsEnabled) return;
+                await edit(value);
+            };
+        }
+        var track = new Border { Child = row, Padding = new Thickness(2), CornerRadius = new CornerRadius(8), VerticalAlignment = VerticalAlignment.Center };
+        track.SetResourceReference(Border.BackgroundProperty, "SettingsFill"); Identify(track, id, ui.Text(titleKey)); return track;
+    }
+
+    /// One row of the selected component's card, as the Mac's card rows: 8 above and below,
+    /// at least 44 high, its content centered on the line.
+    private static Border CompactInspectorRow(FrameworkElement content)
+    {
+        content.VerticalAlignment = VerticalAlignment.Center;
+        return new Border { MinHeight = 44, Padding = new Thickness(14, 8, 14, 8), Child = content };
+    }
+
+    private StackPanel CompactSegmentOption(string title, CompactSegmentTrack track, string? hint)
+    {
+        var stack = new StackPanel();
+        var label = Label(title, 13); label.TextWrapping = TextWrapping.Wrap; stack.Children.Add(label);
+        if (hint != null) stack.Children.Add(Detail(hint));
+        track.Margin = new Thickness(0, 6, 0, 0); stack.Children.Add(track);
+        var first = track.FirstChoice;
+        stack.Opacity = first.IsEnabled ? 1 : 0.5;
+        first.IsEnabledChanged += (_, _) => stack.Opacity = first.IsEnabled ? 1 : 0.5;
+        return stack;
+    }
+
+    private sealed class CompactSegmentTrack : Border
+    {
+        private readonly Grid segments = new();
+        internal RadioButton FirstChoice => (RadioButton)segments.Children[0];
+
+        internal CompactSegmentTrack()
+        {
+            Child = segments; CornerRadius = new CornerRadius(8); Padding = new Thickness(2);
+            SetResourceReference(BackgroundProperty, "SettingsFill");
+        }
+
+        internal RadioButton AddChoice(SettingsWindow window, string group, string text)
+        {
+            var choice = new CompactSegmentChoice(window, group, text);
+            Grid.SetColumn(choice, segments.ColumnDefinitions.Count);
+            // Keep the column weights fixed when a different label becomes semibold.
+            segments.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(choice.NaturalWidth, GridUnitType.Star) });
+            segments.Children.Add(choice); return choice;
+        }
+    }
+
+    private sealed class CompactSegmentChoice : RadioButton
+    {
+        private const double LabelSize = 12, Inset = 8;
+        private readonly double regularWidth, semiboldWidth;
+        internal double NaturalWidth => semiboldWidth + 2 * Inset;
+
+        internal CompactSegmentChoice(SettingsWindow window, string group, string text)
+        {
+            Style = (Style)window.FindResource("SettingsSegmentChoice"); GroupName = group; Content = text;
+            Padding = new Thickness(Inset, 0, Inset, 0); Opacity = 1; // The whole option dims together.
+            // Let the template label inherit the button's fitted font size and weight.
+            FontFamily = window.FontFamily; Resources[typeof(TextBlock)] = new Style(typeof(TextBlock));
+            double WidthAt(FontWeight weight) => new FormattedText(text, PacerFonts.Culture(window), window.FlowDirection,
+                new Typeface(window.FontFamily, FontStyles.Normal, weight, FontStretches.Normal), LabelSize, Brushes.Black,
+                VisualTreeHelper.GetDpi(window).PixelsPerDip).WidthIncludingTrailingWhitespace;
+            regularWidth = WidthAt(FontWeights.Normal); semiboldWidth = WidthAt(FontWeights.SemiBold);
+        }
+
+        protected override Size MeasureOverride(Size available)
+        {
+            // Reserve the template's one-point focus border on each side. Always scale from the full-size label.
+            double textWidth = IsChecked == true ? semiboldWidth : regularWidth;
+            double scale = textWidth > 0 ? Math.Clamp((available.Width - 2 * Inset - 2) / textWidth, 0.85, 1) : 1;
+            if (FontSize != LabelSize * scale) FontSize = LabelSize * scale;
+            return base.MeasureOverride(available);
+        }
+    }
+
+    private static Border InfoBox(string text)
     {
         var body = Label(text, 12); body.TextWrapping = TextWrapping.Wrap; body.LineHeight = 17;
         body.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary");
@@ -64,15 +162,17 @@ internal sealed partial class SettingsWindow
     }
 
     /// The ⓘ beside a title; it shows or hides the explanation under the row.
-    private Button InfoButton(string title, UIElement box, string? id)
+    private Button InfoButton(string title, UIElement box, string? id) => InfoButton(ui, title, box, id);
+    private static Button InfoButton(UiText ui, string title, UIElement box, string? id)
     {
         var glyph = new IconGlyph { Symbol = "info.circle", Width = 14, Height = 14 };
         glyph.SetResourceReference(IconGlyph.InkProperty, "SettingsSecondary");
-        var button = new Button { Style = (Style)FindResource("SettingsSidebarButton"), Width = 22, Height = 22, Padding = new Thickness(0), Margin = new Thickness(3, -2, 0, -2), Content = glyph, VerticalAlignment = VerticalAlignment.Center };
+        var button = new Button { Width = 22, Height = 22, Padding = new Thickness(0), Margin = new Thickness(3, -2, 0, -2), Content = glyph, VerticalAlignment = VerticalAlignment.Center };
+        button.SetResourceReference(StyleProperty, "SettingsSidebarButton");
         string name = ui.Text("main.info").Replace("%@", title, StringComparison.Ordinal);
         Identify(button, (id ?? "settings.row") + ".info", name);
         AutomationProperties.SetItemStatus(button, ui.Text("main.info_hidden"));
-        button.Click += (_, _) => SetInfoShown(button, box, box.Visibility != Visibility.Visible);
+        button.Click += (_, _) => SetInfoShown(ui, button, box, box.Visibility != Visibility.Visible);
         return button;
     }
 
@@ -151,7 +251,86 @@ internal sealed partial class SettingsWindow
         retry.Click += async (_, _) => { await sourceReady; if (!sourceClosed && engine != null) await engine.SendAsync("retryQuota", new { provider }); };
         end.Children.Add(retry);
         quotaRows[provider] = (summary, trend, retry);
-        return InfoRow(ui.Text("main.quota"), end);
+        return InfoRow(ui.Text("provider.usage"), end);
+    }
+
+    private readonly System.Collections.Generic.Dictionary<string, (Ellipse Dot, TextBlock State, TextBlock Detail, Button Action)> statusRows = new();
+
+    /// A row of a module's Status card as the engine words it (`EngineStatusRow`):
+    /// a dot and state, a line under it when the user has something to read, and
+    /// at most one button. `key` is `<provider>.monitoring` or `<provider>.account`.
+    private Grid ModuleStatusRow(string key, string title, string? info = null)
+    {
+        var action = new Button { Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+        Identify(action, "settings." + key + ".action", ""); editors.Add(action);
+        action.Click += async (sender, _) => { if (ReferenceEquals(sender, action) && action.IsEnabled && action.Tag is string kind) await RunStatusAction(key, kind); };
+        var detail = Detail(""); detail.Visibility = Visibility.Collapsed; detail.TextWrapping = TextWrapping.Wrap;
+        Identify(detail, "settings." + key + ".detail", ""); AutomationProperties.SetLiveSetting(detail, AutomationLiveSetting.Polite);
+        var trailing = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var dot = new Ellipse { Width = 7, Height = 7, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center };
+        dot.SetResourceReference(Shape.FillProperty, "SettingsSecondary");
+        var state = Label(ui.Text("monitoring.checking"), 12.5); state.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary"); Identify(state, "settings." + key, state.Text);
+        AutomationProperties.SetLiveSetting(state, AutomationLiveSetting.Polite);
+        action.Margin = new Thickness(8, 0, 0, 0);
+        trailing.Children.Add(dot); trailing.Children.Add(state); trailing.Children.Add(action);
+        statusRows[key] = (dot, state, detail, action);
+        return InfoRow(title, trailing, info, detail, "settings." + key);
+    }
+
+    /// Shows a Status row; `detail` replaces the engine's line when the page knows more.
+    private void RefreshModuleStatusRow(string key, EngineStatusRow? row, string? detail = null)
+    {
+        if (!statusRows.TryGetValue(key, out var parts)) return;
+        bool closed = providerConnectionClosed || engine?.IsConnectionClosed != false;
+        if (closed) row = new EngineStatusRow("failed", "attention", ui.Text("windows.connection.closed"));
+        SetStatus(parts.Dot, parts.State, row?.Text ?? ui.Text("monitoring.checking"), row?.Tone ?? "neutral");
+        string line = detail ?? row?.Detail ?? "";
+        parts.Detail.Text = line; AutomationProperties.SetName(parts.Detail, line);
+        parts.Detail.Visibility = line.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        parts.Detail.SetResourceReference(TextBlock.ForegroundProperty, row?.Tone == "attention" ? "SettingsWarning" : "SettingsSecondary");
+        string? label = row?.Action switch
+        {
+            "openCodex" => ui.Text("codex.hooks.open"), "retry" => ui.Text("connections.retry"), "rescan" => ui.Text("settings.rescan"), _ => null
+        };
+        parts.Action.Tag = closed ? null : row?.Action;
+        parts.Action.Visibility = label == null || closed ? Visibility.Collapsed : Visibility.Visible;
+        if (label != null)
+        {
+            parts.Action.Content = label; AutomationProperties.SetName(parts.Action, label);
+            // The card's one prominent button is Task Monitoring's Open Codex.
+            if (row?.Action == "openCodex" && key.EndsWith(".monitoring", StringComparison.Ordinal)) parts.Action.Style = (Style)FindResource("SettingsProminentButton");
+            else parts.Action.ClearValue(StyleProperty);
+        }
+        parts.Action.IsEnabled = !closed && !busy && !session.RequiresRestart && !demo;
+    }
+
+    /// Runs the module's Settings action once the engine is ready.
+    private async Task RunStatusAction(string key, string kind)
+    {
+        if (sourceClosed || engine == null || busy) return;
+        string provider = key[..key.IndexOf('.')];
+        try
+        {
+            await sourceReady;
+            if (sourceClosed) return;
+            switch (provider, kind)
+            {
+                case ("codex", "openCodex") when key == "codex.account": OpenCodexApplication(); break;
+                case ("codex", "openCodex"): OpenCodexHooksGuide(); break;
+                case ("codex", "retry"): await engine.SendAsync("retryCodexHooks"); break;
+                case ("codex", "update"): await engine.SendAsync("updateCodexHooks"); break;
+                case ("codex", "rescan"): sourceInspection = InspectSavedSourceAsync(); await engine.SendAsync("retryCodexHooks"); break;
+                case ("claude", "retry"): await engine.SendAsync("retryClaudeSetup"); break;
+                case (_, "rescan"): await engine.SendAsync("refreshLocalHarness", new { provider }); break;
+            }
+        }
+        catch (Exception error) when (DeepSeekLoginWindow.Recoverable(error) || error is EngineCommandException) { if (!sourceClosed) ShowIssue("windows.connection.refresh_failed"); }
+    }
+    /// Codex Desktop itself, where the user signs in.
+    private void OpenCodexApplication()
+    {
+        try { using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(GuideContent.CodexApplication) { UseShellExecute = true }); }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException) { ShowIssue("windows.pages.open_failed"); }
     }
 
     private void RefreshProviderQuotaRow(string provider)
@@ -159,6 +338,16 @@ internal sealed partial class SettingsWindow
         if (!quotaRows.TryGetValue(provider, out var row)) return;
         var dashboard = engine?.LatestSnapshot?.QuotaDashboard?.Providers.FirstOrDefault(value => value.Provider == provider);
         bool closed = providerConnectionClosed || engine?.IsConnectionClosed != false;
+        // While the Account row asks the user to sign in, the usage waits for it instead of repeating the read's error.
+        var snapshot = engine?.LatestSnapshot;
+        bool signIn = !closed && (provider == "codex" ? snapshot?.Modules?.FirstOrDefault(value => value.Provider == "codex")?.Account?.State == "signedOut"
+            : provider == "claude" && snapshot?.ClaudeConnection?.State is "signedOut" or "workspaceNeeded");
+        if (signIn)
+        {
+            row.Summary.Text = "—"; row.Summary.ToolTip = null; row.Summary.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary");
+            row.Trend.Visibility = Visibility.Collapsed; row.Retry.Visibility = Visibility.Collapsed;
+            AutomationProperties.SetName(row.Summary, row.Summary.Text); return;
+        }
         string? error = closed ? ui.Text("windows.connection.closed") : dashboard?.Status is { State: "error" } status ? status.Message ?? ui.Text("provider.state.failed") : null;
         if (error != null)
         {
@@ -168,35 +357,33 @@ internal sealed partial class SettingsWindow
         }
         else
         {
-            var parts = new System.Collections.Generic.List<string>();
-            foreach (var (reading, key) in new[] { (dashboard?.FiveHour, "main.quota.left_5h"), (dashboard?.Weekly, "main.quota.left_7d") })
-                if (reading?.RemainingPercent != null)
-                    parts.Add(ui.Text(key).Replace("%@", reading.ValueText, StringComparison.Ordinal).Replace("%%", "%", StringComparison.Ordinal));
-            row.Summary.Text = parts.Count > 0 ? string.Join(" · ", parts) : dashboard?.FiveHour.FreshnessText is { Length: > 0 } fresh ? fresh : ui.Text("provider.state.searching");
+            row.Summary.Text = dashboard?.UsageSummary is { Length: > 0 } summary ? summary : LegacyQuotaSummary(dashboard);
             row.Summary.ToolTip = null; row.Summary.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary");
             row.Trend.Visibility = Visibility.Visible; row.Retry.Visibility = Visibility.Collapsed;
         }
         AutomationProperties.SetName(row.Summary, row.Summary.Text);
     }
 
+    // Older protocol 1 engines send the readings without a Settings summary.
+    private string LegacyQuotaSummary(DashboardProvider? dashboard)
+    {
+        var parts = new List<string>();
+        foreach (var (reading, key) in new[] { (dashboard?.FiveHour, "main.quota.left_5h"), (dashboard?.Weekly, "main.quota.left_7d") })
+            if (reading?.RemainingPercent != null)
+                parts.Add(ui.Text(key).Replace("%@", reading.ValueText, StringComparison.Ordinal).Replace("%%", "%", StringComparison.Ordinal));
+        return parts.Count > 0 ? string.Join(" · ", parts) : dashboard?.FiveHour.FreshnessText is { Length: > 0 } fresh ? fresh : ui.Text("provider.state.searching");
+    }
+
     /// Replaces the plain page title with a page's own header.
     private void SetPaneHeader(UIElement content)
     {
+        if (headerColumn.Children.Count == 1 && headerColumn.Children[0] == content) return;
         headerColumn.Children.Clear();
-        // The default title may have been lent to a header with a trailing control.
-        if (content is FrameworkElement { Parent: Panel lender }) lender.Children.Remove(content);
         headerColumn.Children.Add(content);
     }
-    /// The default title and subtitle with a control at the header's end, as the Mac's PageHeader trailing.
-    private void SetPaneHeader(FrameworkElement trailing, bool keepTitle)
-    {
-        var header = new Grid(); header.ColumnDefinitions.Add(new ColumnDefinition()); header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        headerColumn.Children.Clear(); header.Children.Add(defaultHeader);
-        trailing.VerticalAlignment = VerticalAlignment.Center; trailing.Margin = new Thickness(12, 0, 0, 0); Grid.SetColumn(trailing, 1); header.Children.Add(trailing);
-        headerColumn.Children.Add(header);
-    }
     /// Shows or hides an info button's explanation and paints the button to match.
-    private void SetInfoShown(Button button, UIElement box, bool show)
+    private void SetInfoShown(Button button, UIElement box, bool show) => SetInfoShown(ui, button, box, show);
+    private static void SetInfoShown(UiText ui, Button button, UIElement box, bool show)
     {
         box.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         if (button.Content is IconGlyph glyph) glyph.SetResourceReference(IconGlyph.InkProperty, show ? "SettingsPrimary" : "SettingsSecondary");

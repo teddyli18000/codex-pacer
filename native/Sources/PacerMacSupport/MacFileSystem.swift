@@ -2,26 +2,112 @@ import Darwin
 import Foundation
 import PacerCore
 
-public struct MacFileSystem: PlatformFileSystem {
+public struct MacFileSystem: CodexHookInspectionFiles {
     public init() {}
+    public func resolvedDirectory(_ url: URL) -> URL {
+        guard let path = realpath(url.path, nil) else { return url }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path), isDirectory: true)
+    }
+
     public func metadata(_ url: URL, followingSymbolicLinks: Bool) -> PlatformFileMetadata? {
         var info = stat()
         guard url.isFileURL else { return nil }
         let result = followingSymbolicLinks ? stat(url.path, &info) : lstat(url.path, &info)
         guard result == 0, info.st_size >= 0 else { return nil }
-        return PlatformFileMetadata(identity: "\(info.st_dev):\(info.st_ino)", size: UInt64(info.st_size),
+        return Self.metadata(info, identity: "\(info.st_dev):\(info.st_ino)")
+    }
+
+    /// Match LocalActivityReader's attributesOfItem signature exactly: the
+    /// directory entry's inode alone (no device prefix) and its byte count.
+    package static let codexMetadata: @Sendable (URL) -> PlatformFileMetadata? = { url in
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_size >= 0 else { return nil }
+        return metadata(info, identity: String(info.st_ino))
+    }
+
+    private static func metadata(_ info: stat, identity: String) -> PlatformFileMetadata {
+        PlatformFileMetadata(identity: identity, size: UInt64(info.st_size),
             modified: Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9),
             created: Date(timeIntervalSince1970: Double(info.st_birthtimespec.tv_sec) + Double(info.st_birthtimespec.tv_nsec) / 1e9),
-            isRegularFile: (info.st_mode & S_IFMT) == S_IFREG, isDirectory: (info.st_mode & S_IFMT) == S_IFDIR)
+            isRegularFile: (info.st_mode & S_IFMT) == S_IFREG, isDirectory: (info.st_mode & S_IFMT) == S_IFDIR,
+            changeTicks: Int64(info.st_ctimespec.tv_sec) * 10_000_000 + Int64(info.st_ctimespec.tv_nsec) / 100)
     }
     public func entries(in directory: URL) throws -> [URL] {
         try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+    }
+    public func entries(in directory: URL, maximum: Int) throws -> [URL] {
+        var failed = false
+        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
+            options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles], errorHandler: { _, _ in failed = true; return false }) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        var entries: [URL] = []
+        for case let file as URL in enumerator {
+            guard entries.count < maximum else { throw CocoaError(.fileReadTooLarge) }
+            entries.append(file)
+        }
+        guard !failed else { throw CocoaError(.fileReadUnknown) }
+        return entries
     }
     public func read(_ url: URL, offset: UInt64, maximumBytes: Int) throws -> Data {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         try handle.seek(toOffset: offset)
         return try handle.read(upToCount: maximumBytes) ?? Data()
+    }
+    public func readRegularFile(_ url: URL, maximumBytes: Int) throws -> Data {
+        let descriptor = try Self.openForInspection(url)
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = stat()
+        guard fstat(descriptor, &before) == 0, before.st_mode & S_IFMT == S_IFREG, before.st_size >= 0 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        guard before.st_size <= maximumBytes, before.st_size < Int.max else { throw CocoaError(.fileReadTooLarge) }
+        let data = try handle.read(upToCount: Int(before.st_size) + 1) ?? Data()
+        var after = stat()
+        guard fstat(descriptor, &after) == 0, data.count == before.st_size, before.st_size == after.st_size,
+              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
+              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return data
+    }
+
+    public func namesIncludingHidden(in directory: URL, limit: Int) throws -> Set<String> {
+        let descriptor = try Self.openForInspection(directory, flags: O_DIRECTORY)
+        guard let stream = fdopendir(descriptor) else {
+            let failure = Self.inspectionError(errno)
+            close(descriptor)
+            throw failure
+        }
+        defer { closedir(stream) }
+        var names = Set<String>()
+        while names.count < limit {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                if errno != 0 { throw Self.inspectionError(errno) }
+                break
+            }
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) { String(bytes: $0.prefix(length), encoding: .utf8) }
+            guard let name else { throw CocoaError(.fileReadUnknown) }
+            if name != "." && name != ".." { names.insert(name) }
+        }
+        return names
+    }
+
+    private static func openForInspection(_ url: URL, flags: Int32 = 0) throws -> Int32 {
+        guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | flags)
+        guard descriptor >= 0 else { throw inspectionError(errno) }
+        return descriptor
+    }
+
+    private static func inspectionError(_ code: Int32) -> Error {
+        if code == ENOENT { return CocoaError(.fileReadNoSuchFile) }
+        return POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
     public func replace(_ url: URL, with data: Data) -> Bool {
         let directory = url.deletingLastPathComponent()

@@ -28,12 +28,64 @@ public enum ActivityStage: String, Sendable {
     }
 }
 
+/// Display-only fields from a child transcript's sidecar or spawn header.
+public struct SubagentDisplay: Equatable, Sendable {
+    public let typeTag: String?
+    public let nameTag: String?
+    public let title: String?
+    /// A Codex subagent has no description of its own: its line says what it
+    /// is doing now, as Codex's own list does under the task name.
+    public let titleFollowsState: Bool
+
+    private static func text(_ value: String?, limit: Int) -> String? {
+        guard let value else { return nil }
+        let words = value.components(separatedBy: CharacterSet.whitespacesAndNewlines.union(.controlCharacters))
+        let text = String(words.filter { !$0.isEmpty }.joined(separator: " ").prefix(limit))
+        return text.isEmpty ? nil : text
+    }
+
+    init(role: String?, typeName: String?) {
+        title = Self.text(role, limit: 120)
+        let type = Self.text(typeName, limit: 48)
+        typeTag = type == "self" ? nil : type
+        nameTag = nil
+        titleFollowsState = title == nil
+    }
+
+    init(claudeType: String?, description: String?) {
+        let type = Self.text(claudeType, limit: 48)
+        typeTag = type == "general-purpose" ? nil : type
+        nameTag = nil
+        title = Self.text(description, limit: 120)
+        titleFollowsState = false
+    }
+
+    init(spawn: [String: Any], header: [String: Any]) {
+        func word(_ key: String) -> String? {
+            guard let word = (spawn[key] ?? header[key]) as? String, word.utf8.count <= 48,
+                  word.range(of: #"^[\p{L}\p{N}_-]+\z"#, options: .regularExpression) != nil else { return nil }
+            return word
+        }
+        let role = word("agent_role").flatMap { $0 == "default" ? nil : $0 }
+        let path = (spawn["agent_path"] ?? header["agent_path"]) as? String
+        let leaf = path?.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init)
+        // The task name, written as Codex's own list writes it: "fix_login" reads "Fix login".
+        let task = leaf.flatMap { $0.range(of: #"^[a-z0-9_]{1,64}\z"#, options: .regularExpression) == nil ? nil : $0 }
+            .map { $0.replacingOccurrences(of: "_", with: " ") }.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        typeTag = task ?? role
+        nameTag = task == nil ? nil : role
+        title = task
+        titleFollowsState = true
+    }
+}
+
 public struct SessionActivity: Equatable, Sendable, Identifiable {
     public private(set) var id: String
     public let provider: AgentProvider
     public let sourceHost: String?
     public let sourceHostID: String?
     public private(set) var title: String?
+    public internal(set) var subagentDisplay: SubagentDisplay?
     private(set) var titleWasExplicitlyCleared = false
     public var project: String
     /// A public provider label for collectors that do not read task titles.
@@ -48,6 +100,27 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     private(set) var hostLaunchAt: Date?
     public private(set) var rolloutURL: URL?
     public var isIgnoredCodexSession: Bool { codexOrigin?.ignored == true }
+    /// Set by `ActivityApplicationState` on a Codex thread a Codex for Claude
+    /// run started: it belongs to that Claude task.
+    public var codexDelegation: CodexDelegationLink? {
+        didSet {
+            // Not only a thread still running: one Codex never started a turn in,
+            // or whose state is unknown, takes the ledger's ending too, not a moon.
+            guard let link = codexDelegation, link.status.finished, [.running, .waitingForInput, .unknown].contains(phase) else { return }
+            // A resume can start before the ledger cache receives its new running entry.
+            if let end = link.ended, let start = turnStartedAt, start > end { return }
+            phase = link.status == .ok ? .completed : .interrupted
+            turnFailed = link.status == .failed
+            phaseChangedAt = link.ended ?? link.started
+        }
+    }
+    /// A Codex for Claude executor thread or one of its sub-threads, linked or not.
+    public var isCodexDelegation: Bool { codexDelegation != nil || codexOrigin?.delegated == true }
+    /// Claude can answer only after the run returns its final message.
+    mutating func suppressDelegatedInputWait() {
+        guard phase == .waitingForInput else { return }
+        phase = .running; waitingForApproval = false; stage = .tool
+    }
     /// Set on tasks that run in a Claude cloud Project.
     public private(set) var claudeCloud: ClaudeCloudContext?
     /// The same place on claude.ai, for when Claude Desktop cannot open it.
@@ -66,12 +139,9 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
         var url = URLComponents()
         url.scheme = "codex"; url.host = "threads"; url.path = "/" + threadID
         if let sourceHostID {
-            let sshPrefix = "remote-ssh-discovered:", controlPrefix = "remote-control:"
-            let validSSH = sourceHostID.hasPrefix(sshPrefix) &&
-                String(sourceHostID.dropFirst(sshPrefix.count)).range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,128}\z"#, options: .regularExpression) != nil
-            let validControl = sourceHostID.hasPrefix(controlPrefix) &&
-                String(sourceHostID.dropFirst(controlPrefix.count)).range(of: #"^[A-Za-z0-9_-]{1,128}\z"#, options: .regularExpression) != nil
-            guard validSSH || validControl || sourceHostID == DurableActivityCatalog.hostID else { return nil }
+            let validSSH = ConnectionSource.isValidSSHSourceID(sourceHostID, prefix: ConnectionSource.sshPrefix) ||
+                ConnectionSource.isManagedSSHSourceID(sourceHostID)
+            guard validSSH || sourceHostID == DurableActivityCatalog.hostID else { return nil }
             url.queryItems = [URLQueryItem(name: "hostId", value: sourceHostID)]
         }
         return url.url
@@ -91,12 +161,27 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     mutating func setCloudReplyRate(_ rate: OutputEstimate?) { cloudReplyRate = rate }
     public private(set) var phase: ActivityPhase = .unknown
     public private(set) var turnID: String?
+    /// Start of a request that spans multiple physical turns.
+    var continuedRequestStart: Date?
+    private(set) var endedBySubagentHook = false
+    var context = TaskContextState()
+    public var contextLevel: TaskContextLevel? { context.level }
+
+    /// Evaluated on the host's existing presentation clock, including while a hook is missing.
+    public func compactingSince(at now: Date) -> Date? {
+        guard phase == .running || ([.completed, .interrupted].contains(phase)
+            && (context.start?.at ?? .distantPast) > (phaseChangedAt ?? .distantFuture)) else { return nil }
+        return context.compactingSince(turn: turnID, beganAt: turnStartedAt, now: now)
+    }
+
     public private(set) var turnStartedAt: Date?
     public private(set) var lastObserved: Date?
     public private(set) var phaseChangedAt: Date?
     public private(set) var stage: ActivityStage = .starting
     public private(set) var turnFailed = false
     public private(set) var isHistoricalCompletion = false
+    /// A restored phase stays visible, but only a later transition can make a sound.
+    private(set) var backfilledPhaseAt: Date?
     public private(set) var waitingForApproval = false
     public private(set) var modelName: String?
     /// The latest turn's reasoning effort as the source names it, e.g. `xhigh`.
@@ -104,7 +189,26 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     // A reported null is different from a source that never reported effort.
     private var reasoningEffortReported = false
     private var reasoningEffortReportedAt: Date?
-    public private(set) var isInternalReview = false
+    /// Codex's own reviewers: approval auto-reviews, and the sub-thread a
+    /// `/review` works in. A Codex for Claude review run works in such a
+    /// sub-thread too; there it is the run itself, so it is not one.
+    public var isInternalReview: Bool { autoReviewThread || (reviewSubthread && codexOrigin?.delegated != true) }
+    private var autoReviewThread = false
+    private var reviewSubthread = false
+    /// The sub-thread a Codex for Claude review run works in.
+    public var isCodexReviewRun: Bool { reviewSubthread && codexOrigin?.delegated == true }
+    struct CodexApprovalReviewer: Equatable, Sendable {
+        enum Kind: Equatable, Sendable { case auto, user }
+        let turn: String
+        let kind: Kind
+        let at: Date
+    }
+    /// The reviewer from the last turn context survives a gap that clears `turnID`.
+    private(set) var codexApprovalReviewer: CodexApprovalReviewer?
+    /// Whether the current turn's context names Codex as its default reviewer.
+    public var codexReviewsApprovals: Bool {
+        codexApprovalReviewer?.kind == .auto && codexApprovalReviewer?.turn == turnID
+    }
     enum Charge: Equatable, Sendable {
         case estimatedYuan(total: Double, peak: Double)
         case credits(Double)
@@ -232,6 +336,9 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     }
     /// When the oldest tool still running in this turn started.
     public private(set) var toolWaitStartedAt: Date?
+    mutating func observeToolStart(_ date: Date?) {
+        if phase == .running, stage == .tool { toolWaitStartedAt = date }
+    }
     mutating func applySubagentEvidence(_ evidence: SubagentEvidence) {
         guard !hasLiveEvidence, !isInternalReview, threadID != evidence.parentThreadID,
               parentThreadID == nil || parentThreadID == evidence.parentThreadID else { return }
@@ -261,6 +368,9 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     public private(set) var firstTokenReportedAt: Date?
     private var logTurnStart: Date?
     private var ignoringInheritedHistory = false
+    // token_count and legacy tool results can omit identity. A child rollout can
+    // contain copied ancestor turns, including when the reader attaches mid-file.
+    private var ownsRolloutSegment = false
     mutating func updateParent(_ value: String?) {
         guard let value, let id = provider.validatedSessionID(value), id != threadID else { return }
         parentThreadID = id
@@ -304,22 +414,40 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
         }
         return sample.reportedAt > previous.reportedAt || (sample.reportedAt == previous.reportedAt && exact && !lastMeasuredExact)
     }
+    /// A turn holding for background work writes nothing until the work wakes
+    /// it: its own speed is 0, whatever its last reply measured.
+    private func backgroundWaitRate(at now: Date) -> OutputEstimate? {
+        guard let wait = currentBackgroundWait else { return nil }
+        return OutputEstimate(value: 0, reportedAt: min(wait.since, now), isFresh: true)
+    }
     /// Display continuity is independent of the new turn's accounting baseline.
     public func displayedOutputEstimate(at now: Date) -> OutputEstimate? {
+        if let idle = backgroundWaitRate(at: now) { return idle }
         // A cloud run reports no usage, only the reply it is writing, and an earlier turn's speed would read as live.
         let measured = claudeCloud != nil && phase == .running ? cloudReplyRate : lastMeasuredRate
         guard let sample = measured, now >= sample.reportedAt else { return nil }
         let fresh = now < sample.expiresAt
         return OutputEstimate(value: sample.value, reportedAt: sample.reportedAt, isFresh: fresh)
     }
+    /// A subagent's speed counts toward its task while fresh or while it is
+    /// writing. Callers exclude children that have finished.
+    func contributesLiveRate(_ estimate: OutputEstimate) -> Bool {
+        estimate.isFresh || (phase == .running && [.thinking, .responding].contains(stage))
+    }
     public func displayedRateIsEstimated(at now: Date) -> Bool {
-        (claudeCloud != nil && phase == .running) ||
+        if currentBackgroundWait != nil { return false }
+        return (claudeCloud != nil && phase == .running) ||
         !lastMeasuredExact || projectedRate || lastMeasuredTurnID != turnID || stage == .tool ||
             performanceMeter.hasPendingOutput || displayedOutputEstimate(at: now)?.isFresh != true
     }
     public mutating func mergeDisplayMetadata(from other: SessionActivity) {
-        guard canonicalized().id == other.canonicalized().id else { return }
+        guard canonicalID == other.canonicalID else { return }
+        // A socket observation can omit the review role supplied by the
+        // same thread's rollout header.
+        if other.isCodexReviewRun { reviewSubthread = true }
         if parentThreadID == nil { parentThreadID = other.parentThreadID }
+        if subagentDisplay == nil { subagentDisplay = other.subagentDisplay }
+        if continuedRequestStart == nil, turnID == other.turnID { continuedRequestStart = other.continuedRequestStart }
         if navigationDirectory == nil { navigationDirectory = other.navigationDirectory }
         if desktopSessionID == nil { desktopSessionID = other.desktopSessionID }
         if rolloutURL == nil { rolloutURL = other.rolloutURL }
@@ -332,6 +460,7 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
         if sameTurn, turnCharge == nil, other.turnCharge != nil {
             reportedCharge = other.reportedCharge
         }
+        if sameTurn || bothUnattached { context.merge(other.context) }
         if sameTurn, provider == .codex {
             mergeCodexRequestEvidence(from: other)
             if codexRootTurnID == nil || codexRootTurnID == turnID { codexRootTurnID = other.codexRootTurnID ?? codexRootTurnID }
@@ -372,6 +501,7 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     private var generationRate = GenerationRate()
     private var performanceMeter = ResponsePerformanceMeter()
     public var responsePerformance: ResponsePerformance? { performanceMeter.latest }
+    package var settledResponses: [ResponsePerformance] { performanceMeter.settledResponses }
     /// A released turn can receive numeric accounting without new activity.
     mutating func enrichCompletedUsage(_ event: [String: Any]) {
         guard [.completed, .interrupted].contains(phase), event["threadId"] as? String == threadID,
@@ -410,15 +540,15 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
         return payload[kind.lowercased() == "reasoning" ? "completed_at_ms" : "started_at_ms"] as? Double
     }
     mutating func mergePerformance(from other: SessionActivity) {
-        guard canonicalized().id == other.canonicalized().id, turnID == other.turnID else { return }
+        guard canonicalID == other.canonicalID, turnID == other.turnID else { return }
         performanceMeter.merge(from: other.performanceMeter)
         performanceMeter.apply(sample: nil, latency: other.firstTokenLatency)
         if firstTokenReportedAt == nil { firstTokenReportedAt = other.firstTokenReportedAt }
         rememberRate()
     }
     mutating func applyPerformance(_ update: SessionPerformanceUpdate) {
-        guard canonicalized().id == update.id, turnID == update.turnID else { return }
-        performanceMeter.apply(sample: update.response, latency: update.firstTokenLatency)
+        guard canonicalID == update.id, turnID == update.turnID else { return }
+        performanceMeter.apply(sample: update.response, latency: update.firstTokenLatency, responses: update.settledResponses)
         if firstTokenReportedAt == nil { firstTokenReportedAt = update.firstTokenReportedAt }
         rememberRate()
     }
@@ -429,6 +559,10 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     private var liveStatusOnly = false
     private var retiredTurns: [String] = []
     private var lastIdentifiedTurn: String?
+    var canonicalID: String {
+        guard let threadID else { return id }
+        return provider.activityID(sessionID: threadID, sourceHostID: sourceHostID)
+    }
     public func canonicalized() -> SessionActivity {
         guard let threadID else { return self }
         var value = self
@@ -451,9 +585,10 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     }
 
     /// A session store can establish activity without identifying a turn.
-    package static func observedSession(provider: AgentProvider, session: String, stage: ActivityStage, at date: Date) -> Self {
-        var activity = Self(id: provider.activityID(sessionID: session), project: provider.displayName,
-            provider: provider, sessionID: session)
+    package static func observedSession(provider: AgentProvider, session: String, stage: ActivityStage, at date: Date,
+                                        sourceHostID: String? = nil, sourceHost: String? = nil) -> Self {
+        var activity = Self(id: provider.activityID(sessionID: session, sourceHostID: sourceHostID), project: provider.displayName,
+            sourceHost: sourceHost, sourceHostID: sourceHostID, provider: provider, sessionID: session)
         activity.observedSessionLabel = provider.displayName
         activity.phase = .running
         activity.stage = stage
@@ -551,6 +686,7 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
         }
     }
 
+    var unconfirmedDisplayDeadline: Date? { lastObserved?.addingTimeInterval(15 * 60) }
     public func observedPhase(at now: Date = Date()) -> ActivityPhase {
         if [.completed, .interrupted].contains(phase) { return phase }
         guard lastObserved != nil else { return .unknown }
@@ -563,6 +699,7 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     }
     public func outputEstimate(at now: Date) -> OutputEstimate? {
         guard phase == .running else { return nil }
+        if let idle = backgroundWaitRate(at: now) { return idle }
         if claudeCloud != nil { return displayedOutputEstimate(at: now) }
         let legacy = phaseAwareRate ? generationRate.estimate(at: now) : outputRate.estimate(at: now)
         if legacy?.value == 0 { return legacy }
@@ -580,6 +717,7 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
         return phaseAwareRate ? generationRate.expiresAt : outputRate.expiresAt
     }
     public func detail(at now: Date) -> String {
+        if compactingSince(at: now) != nil { return L10n.text("activity.compacting_context") }
         if turnFailed, phase == .interrupted { return L10n.text("activity.failed") }
         if observedPhase(at: now) == .unknown, phase == .waitingForInput { return L10n.text("activity.last_waiting") }
         if observedPhase(at: now) == .unknown, phase == .running, stage == .tool { return L10n.text("activity.last_tool") }
@@ -654,7 +792,7 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     }
 
     private mutating func acceptCodexProgress(_ raw: Any?, turn: String, at date: Date) {
-        guard acceptsLogAttention, parentThreadID == nil, turnID == turn, phase != .unknown,
+        guard acceptsLogAttention, turnID == turn, phase != .unknown,
               date >= (turnStartedAt ?? .distantPast),
               codexHeldEnding.map({ date <= $0 }) ?? true,
               ![.completed, .interrupted].contains(phase) || date <= (phaseChangedAt ?? date),
@@ -674,10 +812,12 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
         let item = outer == "event_msg" && kind == "item_completed" ? payload["item"] as? [String: Any] : nil
         let reportItem = item.map(CodexProgressEvidence.isReportItem) == true
         guard call || output || reportItem || ["pacer_progress", "pacer_progress_call", "pacer_progress_result"].contains(kind ?? "") else { return false }
-        guard acceptsLogAttention, parentThreadID == nil, let turnID, phase != .unknown,
+        guard acceptsLogAttention, let turnID, phase != .unknown,
               let text = timestamp as? String, let stamp = Self.parseDate(text), stamp >= (turnStartedAt ?? .distantPast) else { return true }
         let explicitTurn = payload["turn_id"] ?? (payload["internal_chat_message_metadata_passthrough"] as? [String: Any])?["turn_id"]
         if let explicitTurn, CodexProgressEvidence.identifier(explicitTurn) != turnID { return true }
+        if let thread = payload["thread_id"] as? String, thread.lowercased() != threadID { return true }
+        if parentThreadID != nil, !isCodexReviewRun, !reportItem, kind != "pacer_progress", !ownsRolloutSegment { return true }
         if reportItem || kind == "pacer_progress" {
             guard payload["turn_id"] as? String == turnID, (payload["thread_id"] as? String)?.lowercased() == threadID else { return true }
             let percent = item.flatMap(CodexProgressEvidence.itemPercent) ?? (kind == "pacer_progress" ? CodexProgressEvidence.integer(payload["percent"]) : nil)
@@ -703,10 +843,13 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
                     // Forked logs embed ancestor headers/history before their
                     // own first turn. They cannot rename or meter this cursor.
                     ignoringInheritedHistory = true
+                    ownsRolloutSegment = false
+                    codexSteps.reports.removeAll()
                     return
                 }
                 threadID = identity
                 ignoringInheritedHistory = false
+                ownsRolloutSegment = true
                 if let stamp { noteHostLaunch(at: stamp) }
             }
             if let title = payload["title"] as? String { updateTitle(title) }
@@ -718,19 +861,50 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
             let rawSubagent = source?["subagent"] ?? source?["subAgent"]
             let subagent = rawSubagent as? [String: Any]
             let role = (subagent?["other"] as? String)?.lowercased()
+            if parentThreadID != nil,
+               let spawn = (subagent?["thread_spawn"] ?? subagent?["threadSpawn"]) as? [String: Any] {
+                subagentDisplay = SubagentDisplay(spawn: spawn, header: payload)
+            }
             let threadSource = (payload["thread_source"] as? String)?.lowercased()
-            isInternalReview = isInternalReview || rawSubagent as? String == "review" || subagent?["review"] != nil ||
-                ["guardian", "auto_review", "autoreview"].contains(role ?? "") ||
+            reviewSubthread = reviewSubthread || rawSubagent as? String == "review" || subagent?["review"] != nil
+            autoReviewThread = autoReviewThread || ["guardian", "auto_review", "autoreview"].contains(role ?? "") ||
                 ["guardian_review", "auto_review", "autoreview"].contains(threadSource ?? "")
             if let cwd = payload["cwd"] as? String { project = URL(fileURLWithPath: cwd).lastPathComponent }
             return
         }
         guard !isIgnoredCodexSession else { return }
+        if parentThreadID != nil, let source = payload["thread_id"] as? String, source.lowercased() != threadID { return }
         if ignoringInheritedHistory {
             // The first owned settings/item/accounting event proves that the
             // copied prefix has ended. Its body is otherwise ignored normally.
-            guard payload["thread_id"] as? String == threadID else { return }
+            guard (payload["thread_id"] as? String)?.lowercased() == threadID else { return }
             ignoringInheritedHistory = false
+        }
+        let outer = value["type"] as? String
+        let kind = payload["type"] as? String
+        if parentThreadID != nil, let thread = payload["thread_id"] as? String, thread.lowercased() == threadID,
+           outer == "token_usage_record" || outer == "turn_context" || outer == "event_msg" {
+            ownsRolloutSegment = true
+        }
+        if !isInternalReview, parentThreadID == nil || (turnID != nil && ownsRolloutSegment),
+           let timestamp = value["timestamp"] as? String,
+           (payload["turn_id"] as? String).map({ $0 == turnID }) ?? true,
+           (payload["thread_id"] as? String).map({ $0.lowercased() == threadID }) ?? true {
+            if outer == "event_msg", kind == "token_count", let info = payload["info"] as? [String: Any],
+               let last = info["last_token_usage"] as? [String: Any], let at = Self.parseDate(timestamp) {
+                context.measure(TaskContextLevel(used: TaskContextLevel.count(last["total_tokens"]),
+                    capacity: TaskContextLevel.count(info["model_context_window"]), at: at, codex: true))
+            } else if outer == "compacted" {
+                if let at = Self.parseDate(timestamp) { context.boundary = max(at, context.boundary ?? .distantPast) }
+                return
+            } else if outer == "event_msg", kind == "item_completed", payload["thread_id"] as? String == threadID,
+                      (payload["item"] as? [String: Any])?["type"] as? String == "ContextCompaction" {
+                guard let at = Self.parseDate(timestamp) else { return }
+                // Codex writes the new window's token_count before the completion record.
+                let start = TaskContextLevel.count(payload["started_at_ms"]).map { Date(timeIntervalSince1970: Double($0) / 1000) }
+                context.boundary = max(start ?? at, context.boundary ?? .distantPast)
+                return
+            }
         }
         if value["type"] as? String == "turn_context" {
             guard let timestamp = value["timestamp"] as? String, let date = Self.parseDate(timestamp),
@@ -742,7 +916,15 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
                 beginCodexTurn(contextTurn, root: payload["root_turn_id"], at: date)
             }
             updateModel(in: payload, effort: "effort", at: date)
-            if modelName?.lowercased().hasPrefix("codex-auto-review") == true { isInternalReview = true }
+            if modelName?.lowercased().hasPrefix("codex-auto-review") == true { autoReviewThread = true }
+            guard let turn = CodexProgressEvidence.identifier(payload["turn_id"]),
+                  payload["thread_id"].map({ ($0 as? String)?.lowercased() == threadID }) ?? true else { return }
+            let reviewer: CodexApprovalReviewer.Kind
+            switch payload["approvals_reviewer"] as? String {
+            case "auto_review", "guardian_subagent": reviewer = .auto
+            default: reviewer = .user
+            }
+            codexApprovalReviewer = .init(turn: turn, kind: reviewer, at: date)
             return
         }
         if value["type"] as? String == "token_usage_record" {
@@ -790,7 +972,6 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
               let timestamp = value["timestamp"] as? String,
               let date = Self.parseDate(timestamp),
               date >= (lastObserved ?? .distantPast) else { return }
-        let kind = payload["type"] as? String
         let eventTurn = payload["turn_id"] as? String
         if ["task_complete", "turn_aborted"].contains(kind ?? ""), value["type"] as? String == "event_msg" {
             // Without an observed start/context there is no current turn to end.
@@ -809,7 +990,7 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
             beginCodexTurn(eventTurn, root: payload["root_turn_id"] ?? (payload["turn_attribution"] as? [String: Any])?["root_turn_id"], at: date)
             if let context = payload["_model_context"] as? [String: Any] {
                 updateModel(in: context, effort: "effort", at: date)
-                if modelName?.lowercased().hasPrefix("codex-auto-review") == true { isInternalReview = true }
+                if modelName?.lowercased().hasPrefix("codex-auto-review") == true { autoReviewThread = true }
             }
             logTurnStart = date
             if retainedLatency == nil, let ms = payload["first_output_latency_ms"] as? Double,
@@ -850,7 +1031,9 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
         let continues = !sameTurn && id != nil && verifiedRoot != nil && verifiedRoot == codexRootTurnID && !codexGoalExpired(at: date) &&
             [.running, .waitingForInput].contains(phase)
         let root = verifiedRoot ?? (sameTurn ? codexRootTurnID : id)
+        let requestStart = continuedRequestStart ?? turnStartedAt
         beginTurn(id, at: date, observed: observed)
+        if continues { continuedRequestStart = requestStart }
         codexRootTurnID = root
         codexGoal = continues || sameTurn ? goal : nil
         codexHeldEnding = nil
@@ -862,16 +1045,19 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
 
     private mutating func beginTurn(_ id: String?, at date: Date, observed: Bool = true) {
         rememberRate()
+        backfilledPhaseAt = nil
         isHistoricalCompletion = false
         logTurnStart = nil
         if (id != nil && id != latencyTurnID) || (id == nil && [.completed, .interrupted].contains(phase)) {
             latencyTurnID = id; latencyStart = nil; retainedLatency = nil
             firstTokenReportedAt = nil
         }
+        if turnID != id { continuedRequestStart = nil }
         // An unknown ID during reconnect does not prove the old turn ended.
         if let id { identifyTurn(id) }
         subagentStates = [:]; subagentStatesObservedAt = nil; projectedRate = false
         hasLiveEvidence = false; liveTurnStarted = false; liveStatusOnly = false
+        endedBySubagentHook = false
         turnID = id
         turnStartedAt = date
         phase = .running
@@ -884,6 +1070,22 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
         generationRate.start(); liveItems.removeAll(); toolWaitStartedAt = nil; backgroundWait = nil; backgroundWaitObservedAt = nil
         performanceMeter.start(turnID: id, at: date, observed: observed)
         phaseChangedAt = date
+    }
+
+    /// A blocked SubagentStop continues the same launch, including any parent
+    /// result already bound to its turn. Only this provisional ending can reopen.
+    mutating func reopenSubagentStop(at date: Date) {
+        guard endedBySubagentHook, let turnID, let threadID else { return }
+        retiredTurns.removeAll { $0 == turnID }
+        applyRuntime(["method": "turn/attached", "threadId": threadID, "turnId": turnID, "at": date.timeIntervalSince1970])
+    }
+
+    /// The parent confirms the outcome of the run that already ended at its hook.
+    mutating func confirmSubagentStop(failed: Bool, interrupted: Bool) {
+        guard endedBySubagentHook else { return }
+        endedBySubagentHook = false
+        turnFailed = failed
+        phase = failed || interrupted ? .interrupted : .completed
     }
 
     private mutating func retireTurn(_ id: String?) {
@@ -902,13 +1104,14 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
 
     /// Retain provenance while rejecting lifecycle/rate assumptions across a gap.
     mutating func markDiscontinuity() {
+        ownsRolloutSegment = false
         logTurnStart = nil
         phase = .unknown
         turnFailed = false; waitingForApproval = false
         turnID = nil
         codexSteps = CodexTurnSteps(); codexRootTurnID = nil
         codexGoal = nil; codexHeldEnding = nil
-        turnStartedAt = nil
+        turnStartedAt = nil; continuedRequestStart = nil; endedBySubagentHook = false
         lastObserved = nil
         phaseChangedAt = nil
         toolCalls.removeAll()
@@ -965,6 +1168,8 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
     }
 
     mutating func markPartialRate() {
+        ownsRolloutSegment = false
+        if parentThreadID != nil { codexSteps.reports.removeAll() }
         guard phaseAwareRate else { return }
         logTurnStart = nil
         let date = lastObserved ?? Date()
@@ -1097,7 +1302,8 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
             let source = (event["source"] as? String ?? "").lowercased().replacingOccurrences(of: "_", with: "")
             if provider == .codex {
                 let model = configured ? event["model"] as? String : modelName
-                isInternalReview = isInternalReview || ["guardianreview", "autoreview", "subagentreview"].contains(source) ||
+                reviewSubthread = reviewSubthread || source == "subagentreview"
+                autoReviewThread = autoReviewThread || ["guardianreview", "autoreview"].contains(source) ||
                     model?.lowercased().hasPrefix("codex-auto-review") == true
             }
             return
@@ -1115,6 +1321,8 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
             let flags = event["flags"] as? [String] ?? []
             if provider == .codex { codexSteps.blockingFlags = Set(flags.filter { ["waitingOnApproval", "waitingOnUserInput"].contains($0) }) }
             if flags.contains("waitingOnApproval") || flags.contains("waitingOnUserInput") {
+                // A thread read on attach reports a wait that was already in progress.
+                if provider == .codex, phase != .waitingForInput { backfilledPhaseAt = phaseChangedAt }
                 phase = .waitingForInput; waitingForApproval = flags.contains("waitingOnApproval")
                 generationRate.setWaiting(true, at: date)
             } else if phase == .waitingForInput, provider != .codex || !codexSteps.isBlocked {
@@ -1151,17 +1359,21 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
               let eventTurn = event["turnId"] as? String, !eventTurn.isEmpty else { return }
         guard !retiredTurns.contains(eventTurn) else { return }
         if method == "turn/completed" {
-            guard turnID == eventTurn || (turnID == nil && liveStatusOnly), [.running, .waitingForInput].contains(phase) else { return }
+            let confirmedAfterQuiet = provider == .claude && phase == .unknown && turnID == eventTurn && event["confirmedAfterQuiet"] as? Bool == true
+            guard turnID == eventTurn || (turnID == nil && liveStatusOnly),
+                  [.running, .waitingForInput].contains(phase) || confirmedAfterQuiet else { return }
             let status = event["status"] as? String
             isHistoricalCompletion = false
             identifyTurn(eventTurn); liveStatusOnly = false
             retireTurn(eventTurn)
+            endedBySubagentHook = provider == .claude && parentThreadID != nil && event["subagentHook"] as? Bool == true
             // Older streams omit status. The owned terminal event still ends
             // the turn, with explicit failure and interruption kept distinct.
             phase = status == "failed" || status == "interrupted" ? .interrupted : .completed
             turnFailed = status == "failed"; waitingForApproval = false
             codexSteps = CodexTurnSteps()
             phaseChangedAt = date; lastObserved = date; hasLiveEvidence = true
+            if event["replayed"] as? Bool == true { backfilledPhaseAt = date }
             generationRate.finish(); outputRate.finishTurn(); liveItems.removeAll(); toolWaitStartedAt = nil; backgroundWait = nil; backgroundWaitObservedAt = nil; toolCalls.removeAll()
             performanceMeter.finish()
             if status != "interrupted" || codexGoal?.status.pauseLabel != nil { holdCodexGoalEnding(at: date) }
@@ -1282,9 +1494,14 @@ public struct SessionActivity: Equatable, Sendable, Identifiable {
 
     /// An initial log/spool baseline is historical even when it contains live-shaped events.
     public mutating func suppressHistoricalCompletionNotifications() {
+        markBackfilledPhase()
         guard provider != .codex else { return }
         liveTurnStarted = false
         isHistoricalCompletion = [.completed, .interrupted].contains(phase)
+    }
+
+    mutating func markBackfilledPhase() {
+        if [.waitingForInput, .completed, .interrupted].contains(phase) { backfilledPhaseAt = phaseChangedAt }
     }
 
     private static let dates = LogDateParser()

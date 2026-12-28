@@ -24,26 +24,60 @@ internal static class PreferencesCodec
         ["deepSeekWeeklyBudget"] = "deepseekWeeklyBudget", ["deepSeekRingPeriod"] = "deepseekRingPeriod",
         ["deepSeekSpeedSource"] = "deepseekSpeedSource", ["deepSeekShowsTurnCost"] = "deepseekShowsTurnCost",
         ["deepSeekLowBalanceLine"] = "deepseekLowBalanceLine", ["deepSeekSpikeLimit"] = "deepseekSpikeLimit",
-        ["deepSeekProgressRing"] = "deepseekProgressRing"
+        ["deepSeekProgressRing"] = "deepseekProgressRing",
+        // Settings → Collaboration keeps each pair's choices under its own keys, as on the Mac.
+        ["codexDelegation"] = DelegationPair + "enabled", ["codexDelegationTrigger"] = DelegationPair + "trigger",
+        ["codexDelegationFollowModel"] = DelegationPair + "followModel", ["codexDelegationModel"] = DelegationPair + "model",
+        ["codexDelegationFollowEffort"] = DelegationPair + "followEffort", ["codexDelegationEffort"] = DelegationPair + "effort",
+        ["codexDelegationFollowFast"] = DelegationPair + "followFast", ["codexDelegationFast"] = DelegationPair + "fast",
+        ["codexDelegationRecords"] = DelegationPair + "records", ["codexDelegationRecordsHours"] = DelegationPair + "recordsHours",
+        ["codexDelegationSandbox"] = DelegationPair + "sandbox", ["codexDelegationWorktree"] = DelegationPair + "worktree",
+        ["codexDelegationInstructions"] = DelegationPair + "instructions", ["codexDelegationMemory"] = DelegationPair + "memory",
+        ["codexDelegationConcurrency"] = DelegationPair + "concurrency", ["codexDelegationQuotaFloor"] = DelegationPair + "quotaFloor",
+        ["codexDelegationIntroDone"] = DelegationPair + "introDone", ["codexDelegationIntroRan"] = DelegationPair + "introRan",
+        ["codexDelegationIntroFinished"] = DelegationPair + "introFinished"
     };
+    private const string DelegationPair = "collaboration.claude>codex.";
+    /// Codex for Claude keys from builds before the pairs; ignored, and dropped at the next save.
+    private static readonly string[] EarlierDelegationKeys = ["codexDelegation", "codexDelegationRows", "codexDelegationModel", "codexDelegationEffort",
+        "codexDelegationFast", "codexDelegationWrite", "codexDelegationTimeout", "codexDelegationConcurrency", "codexDelegationInitiative",
+        "codexDelegationFailureAlerts", "codexDelegationLongRun", "codexDelegationCoachShown", "codexDelegationStatsDays"];
     private static string Key(string property) => Keys.GetValueOrDefault(property, property);
+    private static readonly string[] LegacyCompactKeys = ["compactIslandLayout", "compactComponentOptions", "compactSingleTask",
+        "compactMetric", "quotaWindowID", "claudeQuotaWindowID", "moduleWindows", "quotaRingOuter", "quotaRingInner", "deepseekRingPeriod"];
     internal static DesktopPreferences Decode(ReadOnlySpan<byte> bytes)
     {
         var root = JsonNode.Parse(bytes, documentOptions: new() { MaxDepth = 32 }) as JsonObject ?? throw new JsonException();
         int version = root["schemaVersion"]?.GetValue<int>() ?? throw new JsonException();
         if (version is not (1 or Version)) throw new JsonException();
+        root["showClaudeCloudProjects"] ??= true;
+        root["taskAlertSound"] = root["taskAlertSound"] is JsonValue toggle && toggle.TryGetValue<bool>(out bool on) && on;
+        root["taskAlertSoundName"] = TaskAlertSounds.SystemSounds.Resolve(
+            root["taskAlertSoundName"] is JsonValue nameNode && nameNode.TryGetValue<string>(out var savedName) ? savedName : null);
+        if (root.ContainsKey("sshHostsOff"))
+        {
+            var ids = (root["sshHostsOff"] as JsonArray ?? new JsonArray()).OfType<JsonValue>()
+                .Select(item => item.TryGetValue<string>(out var id) ? id : null).Where(DesktopPreferences.ValidSSHHostId)
+                .Distinct(StringComparer.Ordinal).Take(DesktopPreferences.MaximumOffHosts);
+            root["sshHostsOff"] = JsonSerializer.SerializeToNode(ids);
+        }
+        foreach (string key in new[] { "islandHideMode", "settingsLayoutTab" })
+            if (root[key] != null && (root[key] is not JsonValue choice || !choice.TryGetValue<string>(out _))) root.Remove(key);
+        if (root["taskbarMode"] is not JsonValue taskbar || !taskbar.TryGetValue<bool>(out _)) root.Remove("taskbarMode");
         DesktopPreferences value;
         if (version == 1)
         {
+            root.Remove("compactBarConfiguration");
+            root.Remove("taskbarConfiguration");
             value = root.Deserialize<DesktopPreferences>(Json) ?? throw new JsonException();
-            value = Normalize(value);
+            value = Normalize(value) with { HasLegacyCompactSettings = root.ContainsKey("compactLayout") || root.ContainsKey("compactSingleTask") };
         }
         else
         {
             var properties = JsonSerializer.SerializeToNode(new DesktopPreferences(), Json)!.AsObject();
             foreach (string property in properties.Select(pair => pair.Key).ToArray())
             {
-                if (property is "schemaVersion" or "compactLayout" or "compactComponentOptions" or "islandDisplayPlaces" or "expandedPanelLayout" or "expandedPanelOptions" or "warningKinds" or "providerModes" or "positionChosen" or "displaySelection" or "displayID" or "islandPlacement") continue;
+                if (property is "schemaVersion" or "compactBarConfiguration" or "taskbarConfiguration" or "compactLayout" or "compactComponentOptions" or "islandDisplayPlaces" or "expandedPanelLayout" or "expandedPanelOptions" or "warningKinds" or "providerModes" or "positionChosen" or "displaySelection" or "displayID" or "islandPlacement") continue;
                 if (root.TryGetPropertyValue(Key(property), out var saved)) properties[property] = saved?.DeepClone();
             }
             string displayID = ReadDisplayID(root);
@@ -51,7 +85,6 @@ internal static class PreferencesCodec
             bool namedDisplay = NamedDisplayFallback(root) &&
                 root["displayName"] is JsonValue name && name.TryGetValue<string>(out var displayName) && !string.IsNullOrEmpty(displayName);
             properties["displaySelection"] = MainDisplay(displayID) && !namedDisplay ? MainDisplayMode(root, displayID) : "specified";
-            properties["lastSettingsPane"] = properties["lastSettingsPane"]?.GetValue<string>() == "collapsedBar" ? "collapsed" : properties["lastSettingsPane"]?.DeepClone();
             properties["positionChosen"] = root["islandPosition"] is JsonValue position && position.TryGetValue<string>(out var chosen)
                 && chosen is "center" or "topLeft" or "bottomLeft" or "topRight" or "bottomRight";
             var providers = properties["providerModes"]!.AsObject();
@@ -82,16 +115,25 @@ internal static class PreferencesCodec
                 var layoutObject = JsonNode.Parse(data) as JsonObject;
                 if (layoutObject?["warnings"] is JsonArray warnings)
                 {
-                    // Layout schema 10 turns low account credits on, as Core's decoder does.
+                    // Layout schemas 10 and 11 turn low account credits and Codex reset expiry on, as Core's decoder does.
                     var kinds = warnings.DeepClone().AsArray();
                     if (layoutObject["version"] is JsonValue schema && schema.TryGetValue<int>(out int saved) && saved < 10
                         && !kinds.Any(kind => kind?.GetValue<string>() == "lowCredits")) kinds.Add("lowCredits");
+                    if (layoutObject["version"] is JsonValue current && current.TryGetValue<int>(out int layoutVersion) && layoutVersion < 11
+                        && !kinds.Any(kind => kind?.GetValue<string>() == "resetExpiry")) kinds.Add("resetExpiry");
                     properties["warningKinds"] = kinds;
                 }
             }
+            string? configuration = ReadData(root["compactBarConfiguration"], CompactBarSettings.ByteLimit);
+            var compact = CompactBarSettings.Read(configuration);
+            string? taskbarConfiguration = ReadData(root["taskbarConfiguration"], CompactBarSettings.ByteLimit);
+            if (compact != null) properties["warningKinds"] = JsonSerializer.SerializeToNode(compact.Warnings.Where(DesktopPreferences.WarningChoices.Contains).Distinct());
             value = Normalize(properties.Deserialize<DesktopPreferences>(Json) ?? throw new JsonException()) with
             {
-                IslandPlacement = ReadIslandPlacement(root["islandPlacement"]), CompactComponentOptions = ReadComponentOptions(root["compactComponentOptions"]),
+                CompactBarConfiguration = compact == null ? null : configuration,
+                TaskbarConfiguration = CompactBarSettings.Read(taskbarConfiguration) == null ? null : taskbarConfiguration,
+                HasLegacyCompactSettings = LegacyCompactKeys.Any(key => key != "deepseekRingPeriod" && root.ContainsKey(key)),
+                IslandPlacement = ReadIslandPlacement(root["islandPlacement"]), CompactComponentOptions = ReadData(root["compactComponentOptions"], CompactChoices.ByteLimit),
                 IslandDisplayPlaces = ReadDisplayPlaces(root["islandDisplayPlaces"]),
                 ExpandedPanelLayout = ReadData(root["expandedPanelLayout"], PanelChoices.LayoutByteLimit),
                 ExpandedPanelOptions = ReadData(root["expandedPanelOptions"], PanelChoices.OptionsByteLimit)
@@ -104,20 +146,7 @@ internal static class PreferencesCodec
             DurableOptInMigrated = root["durableOptInMigrated"] is JsonValue durable && durable.TryGetValue<bool>(out bool decided) && decided
         };
     }
-    // Damaged component choices read as the defaults without touching other settings.
-    private static string? ReadComponentOptions(JsonNode? node)
-    {
-        if (node is not JsonValue value || !value.TryGetValue<string>(out var text)) return null;
-        try
-        {
-            byte[] data = Convert.FromBase64String(text);
-            if (data.Length > CompactChoices.ByteLimit || JsonNode.Parse(data) is not JsonObject) return null;
-            return new UTF8Encoding(false, true).GetString(data);
-        }
-        catch (Exception error) when (error is FormatException or JsonException or DecoderFallbackException or ArgumentException) { return null; }
-    }
-    // A damaged panel layout reads as automatic and damaged choices as the
-    // defaults, without touching other settings.
+    // Each Data preference has its own size limit and recovers independently.
     private static string? ReadData(JsonNode? node, int limit)
     {
         if (node is not JsonValue value || !value.TryGetValue<string>(out var text)) return null;
@@ -150,6 +179,16 @@ internal static class PreferencesCodec
     }
     private static DesktopPreferences Normalize(DesktopPreferences value) => value with
     {
+        // Collaboration choices outside the lists fall back to their defaults without losing the rest.
+        CodexDelegationTrigger = value.CodexDelegationTrigger is "command" ? "command" : "ask",
+        CodexDelegationModel = DesktopPreferences.ValidDelegationModel(value.CodexDelegationModel) ? value.CodexDelegationModel : "",
+        CodexDelegationEffort = DesktopPreferences.DelegationEfforts.Contains(value.CodexDelegationEffort) ? value.CodexDelegationEffort : "high",
+        CodexDelegationRecords = DesktopPreferences.DelegationRecords.Contains(value.CodexDelegationRecords) ? value.CodexDelegationRecords : "turn",
+        CodexDelegationRecordsHours = DesktopPreferences.DelegationRecordsHours.Contains(value.CodexDelegationRecordsHours) ? value.CodexDelegationRecordsHours : 24,
+        CodexDelegationSandbox = DesktopPreferences.DelegationSandboxes.Contains(value.CodexDelegationSandbox) ? value.CodexDelegationSandbox : "workspace-write-network",
+        CodexDelegationInstructions = DesktopPreferences.CleanDelegationInstructions(value.CodexDelegationInstructions),
+        CodexDelegationConcurrency = DesktopPreferences.DelegationConcurrency.Contains(value.CodexDelegationConcurrency) ? value.CodexDelegationConcurrency : 3,
+        CodexDelegationQuotaFloor = DesktopPreferences.DelegationQuotaFloors.Contains(value.CodexDelegationQuotaFloor) ? value.CodexDelegationQuotaFloor : 0,
         DisplaySelection = value.DisplaySelection is "primary" or "specified" ? value.DisplaySelection : "automatic",
         Language = value.Language is "en" or "zh-Hans" ? value.Language : "system",
         AppTheme = value.AppTheme is "light" or "dark" ? value.AppTheme : "auto",
@@ -157,6 +196,9 @@ internal static class PreferencesCodec
         Position = value.Position is "center" or "topLeft" or "bottomLeft" or "topRight" or "bottomRight" ? value.Position : "center",
         DisplayMode = value.DisplayMode is "notch" or "floating" ? value.DisplayMode : "automatic",
         IslandAppearance = value.IslandAppearance is "classic" or "graphite" or "liquidGlassLight" ? value.IslandAppearance : "liquidGlass",
+        IslandHideMode = value.IslandHideMode is "idle" or "always" ? value.IslandHideMode : "never",
+        SettingsLayoutTab = DesktopPreferences.EditorTab(value.LastSettingsPane) ?? (value.SettingsLayoutTab == "expandedPanel" ? "expandedPanel" : "collapsedBar"),
+        IslandExpandMode = value.IslandExpandMode == "click" ? "click" : "hover",
         CompactBarSize = DesktopPreferences.BarSizes.Contains(value.CompactBarSize) ? value.CompactBarSize : "standard",
         CompactComponentOptions = value.CompactComponentOptions is { } options && Encoding.UTF8.GetByteCount(options) <= CompactChoices.ByteLimit ? options : null,
         IslandDisplayPlaces = value.IslandDisplayPlaces is { } places && Encoding.UTF8.GetByteCount(places) <= IslandScreenMemory.ByteLimit ? places : null,
@@ -172,25 +214,34 @@ internal static class PreferencesCodec
         DeepSeekRingPeriod = value.DeepSeekRingPeriod is "week" ? "week" : "day",
         CompactSingleTask = value.CompactSingleTask is "count" or "percent" ? value.CompactSingleTask : "stage",
         CompactMetric = value.CompactMetric is "pace" ? "pace" : "remaining",
-        LastSettingsPane = value.LastSettingsPane is "overview" or "history" or "general" or "appearance" or "collapsed" or "expandedPanel" or "notifications" or "codex" or "claude" or "deepseek" or "modules" or "remote" or "about" or "support" or "reminders" or "connections" or "help" or "whatsNew"
-            || DesktopPreferences.IsStoredHarnessPane(value.LastSettingsPane) ? value.LastSettingsPane : "overview"
+        LastSettingsPane = ReadPane(DesktopPreferences.SettingsPage(value.LastSettingsPane))
     };
+    private static string ReadPane(string pane) => pane is "overview" or "history" or "general" or "appearance" or "layout" or "position"
+        or "notifications" or "codex" or "claude" or "deepseek" or "modules" or "collaboration" or "remote"
+        or "about" or "support" or "reminders" or "connections" or "help" or "whatsNew" || DesktopPreferences.IsStoredHarnessPane(pane) ? pane : "overview";
+
     internal static byte[] Encode(DesktopPreferences value, ReadOnlySpan<byte> original = default)
     {
         if (!value.IsValid) throw new JsonException();
         JsonObject root = original.IsEmpty ? new() : JsonNode.Parse(original)!.AsObject();
+        bool preserveLegacy = (value.CompactBarConfiguration != null || value.HasLegacyCompactSettings)
+            && root["schemaVersion"]?.GetValue<int>() == Version;
         bool preserveMainDisplay = root["schemaVersion"]?.GetValue<int>() == Version && MainDisplay(ReadDisplayID(root))
             && value.DisplaySelection == MainDisplayMode(root, ReadDisplayID(root));
         var properties = JsonSerializer.SerializeToNode(value, Json)!.AsObject();
+        var defaults = JsonSerializer.SerializeToNode(new DesktopPreferences(), Json)!.AsObject();
         if (root["schemaVersion"]?.GetValue<int>() == 1)
             foreach (string property in properties.Select(pair => pair.Key)) root.Remove(property);
         root["schemaVersion"] = Version;
         foreach (var property in properties)
         {
-            if (property.Key is "schemaVersion" or "compactLayout" or "compactComponentOptions" or "islandDisplayPlaces" or "expandedPanelLayout" or "expandedPanelOptions" or "warningKinds" or "providerModes" or "positionChosen" or "displaySelection" or "displayID") continue;
+            if (property.Key is "schemaVersion" or "compactBarConfiguration" or "taskbarConfiguration" or "compactLayout" or "compactComponentOptions" or "islandDisplayPlaces" or "expandedPanelLayout" or "expandedPanelOptions" or "warningKinds" or "providerModes" or "positionChosen" or "displaySelection" or "displayID") continue;
             string key = Key(property.Key);
+            if (LegacyCompactKeys.Contains(key) && (preserveLegacy ||
+                !root.ContainsKey(key) && JsonNode.DeepEquals(property.Value, defaults[property.Key]))) continue;
             if (property.Value == null) root.Remove(key); else root[key] = property.Value.DeepClone();
         }
+        foreach (string key in EarlierDelegationKeys) root.Remove(key);
         if (NamedDisplayFallback(root)) root.Remove("displaySelection");
         if (value.DisplaySelection == "specified")
         {
@@ -208,18 +259,24 @@ internal static class PreferencesCodec
             else root["displayID"] = 0;
         }
         if (!value.HasChosenPosition) root.Remove("islandPosition");
-        root["settingsPane"] = value.LastSettingsPane == "collapsed" ? "collapsedBar" : value.LastSettingsPane;
+        foreach (string key in new[] { "minimalNotch", "autoAvoidApps", "avoidBrowsers", "avoidAppPaths", "expandOnTaskEnd" }) root.Remove(key);
         root["floatingIsland"] = value.DisplayMode == "floating";
         foreach (var provider in value.ProviderModes) root["providerModule." + provider.Key] = provider.Value;
-        foreach (var ring in new[] { ("quotaRingOuter", value.QuotaRingOuter), ("quotaRingInner", value.QuotaRingInner) })
-            if (ring.Item2.Length == 0) root.Remove(ring.Item1); else root[ring.Item1] = ring.Item2;
-        if (value.CompactLayout == null) root.Remove("compactIslandLayout");
-        else root["compactIslandLayout"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(value.CompactLayout));
-        if (value.CompactComponentOptions == null) root.Remove("compactComponentOptions");
-        else root["compactComponentOptions"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(value.CompactComponentOptions));
+        if (!preserveLegacy)
+        {
+            foreach (var ring in new[] { ("quotaRingOuter", value.QuotaRingOuter), ("quotaRingInner", value.QuotaRingInner) })
+                if (ring.Item2.Length == 0) root.Remove(ring.Item1); else root[ring.Item1] = ring.Item2;
+            if (value.CompactLayout == null) root.Remove("compactIslandLayout");
+            else root["compactIslandLayout"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(value.CompactLayout));
+            if (value.CompactComponentOptions == null) root.Remove("compactComponentOptions");
+            else root["compactComponentOptions"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(value.CompactComponentOptions));
+        }
+        if (value.CompactBarConfiguration == null) root.Remove("compactBarConfiguration");
+        else root["compactBarConfiguration"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(value.CompactBarConfiguration));
         if (value.IslandDisplayPlaces == null) root.Remove("islandDisplayPlaces");
         else root["islandDisplayPlaces"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(value.IslandDisplayPlaces));
-        foreach (var (key, data) in new[] { ("expandedPanelLayout", value.ExpandedPanelLayout), ("expandedPanelOptions", value.ExpandedPanelOptions) })
+        foreach (var (key, data) in new[] { ("taskbarConfiguration", value.TaskbarConfiguration),
+            ("expandedPanelLayout", value.ExpandedPanelLayout), ("expandedPanelOptions", value.ExpandedPanelOptions) })
             if (data == null) root.Remove(key); else root[key] = Convert.ToBase64String(Encoding.UTF8.GetBytes(data));
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(root, Json);
         if (bytes.Length > PreferencesStore.MaximumBytes) throw new JsonException();

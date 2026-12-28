@@ -17,15 +17,35 @@ python scripts/windows/test_contract.py
 - Builds stage an immutable source snapshot outside OneDrive and reuse an isolated SwiftPM cache under the temporary directory. `output/windows/engine-location.json` records the snapshot, cache and configuration; the executable is `<scratch>/x86_64-unknown-windows-msvc/<configuration>/PacerEngine.exe`.
 - Parallel worktrees should set `PACER_WINDOWS_SCRATCH_PATH` so one build cannot replace another worktree's test executable or resources.
 - Toolchains outside the worktree are named with `PACER_SWIFT_ROOT`, `PACER_WINDOWS_SDK_ROOT` and `PACER_DOTNET_ROOT`.
+- Each checkout keeps its own .NET CLI home in `output/dotnet-home`. `environment.ps1` sets `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0`, so a first build in a new worktree no longer adds that home's `.dotnet\tools` folder to the user `PATH`. Dozens of such entries made the user `PATH` too long for the Visual Studio developer shell, and engine builds then failed to find `vcruntime.h`.
 - SwiftPM's native build system prints deprecation and `debug` symlink notices; those are build-tool notices, not compiler warnings. CI fails on compiler warnings in both the test and build logs.
 
 ## Protocol
 
-The engine speaks bounded newline-delimited JSON on stdin and stdout. Requests carry `protocolVersion: 1`, an `id` and a `method`. `initialize` supplies the enabled providers and source roots; `shutdown` closes owned work. New fields must be optional so existing DTOs stay compatible.
+The engine speaks bounded newline-delimited JSON on stdin and stdout. Requests carry `protocolVersion: 1`, an `id` and a `method`. `initialize` supplies the enabled providers and source roots; `shutdown` closes owned work. New fields must be optional so existing DTOs stay compatible. The host serializes stdin writes. Once a frame starts, its writer keeps the pipe until the newline is delivered. A caller's timeout can abandon the reply immediately. A transport failure, or stdin that accepts nothing for 60 seconds, closes the engine before another command can use a partial frame.
 
 - Never save live protocol bodies: they carry task display metadata. Diagnostics and acceptance records exclude credentials, account identity and private task content.
 - The optional `hello.harnessModules` lists extra module IDs supported by the engine. A host that understands them sets `supportsHarnessModules` on `initialize`. Without that exchange, both sides keep the original three modules on protocol 1.
+- At startup, on wake and once a minute, Windows compares the local hook installation with its last verified fingerprint. A match reports `running` without starting Codex or the installer helper. A transient error keeps the last confirmed state for that target. With no confirmed state, the engine sends `settingUp`. While approval is pending, the engine checks the trust file every two seconds and asks the coordinator to verify a change. Spool and rollout events update tasks independently of hook status. Each failed or inconclusive attempt adds one line to `Diagnostics\codex-hook-failures.jsonl` beside the host's `CrashLogs` folder, capped at 64 KB. A line holds only the time, stage, category, JSON-RPC code, attempt and elapsed milliseconds.
+- `codexHooks.updateAvailable` is true only while a seven-hook installation is running and the installed Codex supports both compaction events. Codex trusts the whole hook file, so ordinary setup and `retryCodexHooks` preserve those seven hooks. Send `updateCodexHooks` with no parameters to install all nine. The engine rejects the command when the update is unavailable. After the update, `codexHooks.pending` counts every installed hook awaiting approval. See [Codex hooks](development.md#codex-hooks) for capability detection and first setup.
 - While configuration suspends task projection, the engine holds at most four DeepSeek browser requests. Cancellation, a new binding, sleep and shutdown clear them.
+
+### Quota components
+
+WPF sends `useQuotaComponents: true` with every `projectCompactBar` request. A fresh profile omits the layout and options. For migration, the shell supplies the 4.10.0 settings, enabled providers and current readings. It saves the returned `configurationJSON` under `compactBarConfiguration` and passes it back as `configuration`. Each instance has a lane ID of the form `quota:<uuid>`. Its component contains the `quota` drawing and number entries. The editor uses `quotaServices` for service names, availability and periods.
+
+| Action kind | Fields |
+| --- | --- |
+| `addQuota` | The reply identifies the new instance in `addedQuota`. |
+| `quota` | Set `component` to an existing instance ID. Use `field` and `value` to edit `track` (`one` or `two`), `show` (`ringAndNumber`, `ringOnly`, `numberOnly`), `number` (`remaining`, `pace`) or `numberFrom` (`first`, `second`, `alternate`). For `service` and `period`, include the row in `offset` (0 or 1) and a provider ID or period (`5h`, `7d`) in `value`. |
+| `shared` | Set `field` to `paceTick` or `lowColor` and `value` to the string `"true"` or `"false"`. |
+| `option` | Set `field` to `multiRing`, `multiCore`, `endMark`, `statusShow`, `statusWidth`, `rateMeasure`, `firstOutput`, `clockShow`, `warningStyle` or `warningLimit`. The string in `value` contains a JSON literal, including the quotes for a string option. The other options keep their saved values. |
+| `singleTask` | Set `value` to `stage`, `count` or `percent`. |
+| `icons` | Set `value` to `single` or `separate` for the taskbar. The island ignores this choice. |
+
+`hide`, `move` and `shift` accept instance IDs. `restore` replaces the configuration with the standard one for the enabled services. Core rejects the whole request for an unknown instance or edit field, an invalid row, or a value it cannot read, including an option literal of the wrong type or an unknown choice.
+
+The wallet context's `budgetWindow` carries the budget chosen by `deepseekRingPeriod`, with the other budget as fallback. The optional `credits[].hasReading` distinguishes a startup placeholder from a credit response whose percentage is unavailable. A placeholder remains eligible when Core migrates automatic rings.
 
 ## Shared Core and platform boundaries
 
@@ -38,13 +58,35 @@ The engine speaks bounded newline-delimited JSON on stdin and stdout. Requests c
 
 The platform contract (`windows/platform-contract.json`, checked by `check-contract.py` in CI) scans every Core source and rejects host imports and platform or business conditionals. Only `FoundationNetworking` and `CoreGraphics` may appear in a conditional import, and only as the import. It also checks package identity, dependency pins, native resources and target wiring, and pins the digests of the Mac shipping files and release scripts (`protectedFiles`), so changing one of those needs a contract update in the same change. Windows CI also compiles a forbidden Windows-type reference with the real Core compiler command and expects it to fail.
 
+## Time zone
+
+Foundation on Windows reports GMT as the current zone. The host passes the user's zone at launch: its IANA name (`--time-zone`), chosen for the Windows "Country or region" where one Windows zone covers several (Hong Kong within China Standard Time), and always its current UTC offset (`--time-zone-offset`). The engine sets the name as `NSTimeZone.default`, or the offset when Foundation can't load the name. With "Adjust for daylight saving time automatically" off, the host passes only the offset, since Windows then keeps standard time all year. The zone is read once per engine launch.
+
+`Calendar.current` and an unzoned `DateFormatter` follow that default; `TimeZone.current`, `TimeZone.autoupdatingCurrent` and a `Date.FormatStyle`'s own zone stay GMT. Core therefore formats dates only through `L10n.format` and `L10n.date`, which take the zone from the calendar, and names the user's zone with `L10n.timeZone`. `LocalTimeZoneFormattingTests` rejects a bare `.formatted(` or `TimeZone.current` in Core. The reference fixture runs in GMT.
+
+## Antigravity
+
+Antigravity 2.35.2 installs an unsigned Electron application and an unsigned language server. The engine and desktop look for the app in the current user's Google Antigravity uninstall entry, the current user's protocol registration, then `%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe`. They verify the fixed drive, regular files, product and company version strings, and the bundled `resources\bin\language_server.exe`. The desktop starts the verified executable with no arguments. The guide asks the main window to close before reopening it.
+
+Antigravity leaves old hub files behind on Windows. The engine lists up to 4096 directory entries and checks the 32 most recently modified hub candidates. Exactly one of those candidates must pass verification. Its file must have one link and belong to the current user. Before binding, the engine verifies the process user, image path, creation time and ownership of the IPv4 loopback listener. Each request checks the hub stamp and process creation time. Each WinHTTP POST connects directly to that listener and has two seconds to finish, including reading the bounded, uncompressed response.
+
+The `quota` projection follows the group saved in `harnessQuotaGroups` under the descriptor's defaults key. Gemini is the default. The optional `groupedQuota` snapshot and quota alerts cover both groups. The desktop uses `modules[].quotaGroups` for the picker and `quotaDashboard.providers[].groupWeeks` for each weekly reading and its available history. `applicationInstalled` tells the desktop whether it can offer Open Antigravity or Get when only the data folder remains.
+
+On Windows, Antigravity's "Keep in menu bar" (Settings, Application) starts off, so closing its last window quits the app and its language server. When the hub goes away, the engine keeps the last reading instead of retiring it. A new hub's coordinator shows it until it reads its own value or reports an error. With no hub at start, the engine restores the newest saved reading for the data folder (`QuotaHistoryStore.restoreLatest`, at most a week old). The reading ages like any other quota and shows as late after ten minutes. While the module is on, the engine watches `%APPDATA%\Antigravity\app_storage.json`, which Antigravity replaces by renaming. Only the string `"true"` under `runInBackground` counts as on; a missing file or value means Antigravity's Windows default, off. `modules[].keepsRunningInBackground` carries the value, and Settings shows its guide row while it is `false`. The value is `nil` when the app is not installed or the module is off; a file that can't be read, such as during Antigravity's own write, keeps the last value. `--demo-antigravity` projects `false`.
+
+Restart Antigravity to load its Pacer plugin. If its reporter still holds the plugin directory open during removal, the engine retries each minute and when the desktop reports that Antigravity has exited. The profile folder itself only has to be a plain folder, since Windows often gives it to Administrators or SYSTEM; `.gemini` and everything below it must belong to the current user.
+
+The engine also reads the agy CLI's `%USERPROFILE%\.gemini\antigravity-cli`. `WindowsAntigravityLocalHost.cliHolders` uses `WindowsProcessOwnership.writers` to find an `agy.exe` that holds a conversation's database or its root's presence lock open for writing; that writer's process also supplies the terminal a click returns to. If the database's writers cannot be read, the turn's liveness stays unknown.
+
+SSH hosts read Antigravity's SSH list from `%APPDATA%\Antigravity\app_storage.json` through `WindowsAntigravityAppSettings.sshDestinations`. The host helper and the progress plugin setup run through `WindowsSSHServices`, as Codex and Claude hosts do; a command longer than the process command-line limit goes through `WindowsSSHInvocation` on stdin, which the helper also reads for interval changes. The engine passes the ring to the monitor from `scheduleLocalHarnessProgress` and before a monitor starts. A host's agy task reports `remoteAntigravityCli` when clicked, and the desktop shows its message.
+
 ## WorkBuddy
 
 WorkBuddy (the China build, data in `%USERPROFILE%\.workbuddy`) and WorkBuddy AI (the international build, `%USERPROFILE%\.workbuddy-ai`) are separate modules. Like the other services, each is automatic: it turns on when Pacer finds its app or its data folder, and its own Settings page or the Module Library turns it off. The app is found in `%ProgramFiles%` or `%LOCALAPPDATA%\Programs`, or in a folder the user chose while installing it, through the `workbuddy://` or `workbuddy-ai://` handler it registers (HKCU, then HKLM). Pacer opens it only from a local drive, by its own executable name, with Tencent's signature. Pacer opens `workbuddy.db` read-only when the WAL and SHM are present. Set `WORKBUDDY_CONFIG_DIR` or `WORKBUDDY_AI_CONFIG_DIR` to an absolute path in Pacer’s environment, or choose a folder in the module's Settings page, to use a different directory. The account snapshot limits reads to the signed-in user. The query checks the 512 most recently inserted session rows and follows observed sessions by primary key. Pacer can miss an older session resumed outside those rows.
 
 WorkBuddy AI 5.9.4 wrote both a reply and a manual stop as `completed`. Pacer checks the same turn in the local transcript to distinguish completion, cancellation and a pending question. It keeps task metadata, not the text of prompts, replies or answers. A completed or interrupted turn can remain in the inbox; a baseline read does not send an alert. The default profile can open an exact conversation through the signed WorkBuddy app.
 
-A running task shows its stage like the other modules (starting, thinking or a tool), never the cloud icon that cloud polls use. The transcript holds a model response only once it ends. WorkBuddy's HY models think for 2.5 to 3 minutes before their first step, so `WorkBuddyRunLog` reads the stage live from WorkBuddy's process logs, `logs/<date>/<name>__<32 hex digits>.log`. A task's process is named after the task's folder, and WorkBuddy's own new-task folders are named by date and time; `__workbuddy_cli_host` also runs tasks, so every such log is read. It reads only the `[SessionRunStateMachine] transition` lines: session, event, state, whether a tool is named, and the local time at the start of the line. That time follows the system region's format: `[2026年11月15日 下午10:05:20.514]` on a Chinese Windows, `[11/15/2026, 1:54:39 PM.902]` on a Mac with US formats. The reader takes the numbers in order, with the four-digit year first or third. It uses a 12-hour clock when the text says AM or PM, and when day and month could swap it picks the reading nearer the file's last write. The time is read in `Calendar.current`'s zone, which follows the offset the host passes at startup; Foundation's `TimeZone.current` is GMT on Windows. Without a readable time, a line takes the file's last write. It follows the eight newest logs written in the last 15 minutes, today's and yesterday's, lists them again at most every 5 seconds, and reads what they appended during the monitor's 1-second check. A new stage triggers a refresh; other log lines don't. A state from before the turn started is ignored. Without the log, an open tool call means a tool and anything else means thinking.
+A running task shows its stage like the other modules (starting, thinking or a tool), never the cloud icon that cloud polls use. The transcript holds a model response only once it ends. WorkBuddy's HY models think for 2.5 to 3 minutes before their first step, so `WorkBuddyRunLog` reads the stage live from WorkBuddy's process logs, `logs/<date>/<name>__<32 hex digits>.log`. A task's process is named after the task's folder, and WorkBuddy's own new-task folders are named by date and time; `__workbuddy_cli_host` also runs tasks, so every such log is read. It reads only the `[SessionRunStateMachine] transition` lines: session, event, state, whether a tool is named, and the local time at the start of the line. That time follows the system region's format: `[2026年11月15日 下午10:05:20.514]` on a Chinese Windows, `[11/15/2026, 1:54:39 PM.902]` on a Mac with US formats. The reader takes the numbers in order, with the four-digit year first or third. It uses a 12-hour clock when the text says AM or PM, and when day and month could swap it picks the reading nearer the file's last write. The time is read in `Calendar.current`'s zone, which follows the [zone the host passes at startup](#time-zone); Foundation's `TimeZone.current` is GMT on Windows. Without a readable time, a line takes the file's last write. It follows the eight newest logs written in the last 15 minutes, today's and yesterday's, lists them again at most every 5 seconds, and reads what they appended during the monitor's 1-second check. A new stage triggers a refresh; other log lines don't. A state from before the turn started is ignored. Without the log, an open tool call means a tool and anything else means thinking.
 
 A tool call that writes a file holds the whole file, and WorkBuddy appended 342 KB in three seconds while writing a web page. The transcript reader catches up on up to 32 MB of new lines and parses lines up to 8 MB. A first read, or a larger gap, starts at the latest request: it searches back for `"startsNewUserRequest":true` in raw bytes, up to 32 MB. Before 11/15 a burst over 256 KB restarted the reader at the last 256 KB, past the request that opened the turn. The row then lost its turn: no ring, model or speed, and "Awaiting usage".
 
@@ -63,7 +105,7 @@ On Windows, FoundationNetworking's URLSession keeps one worker thread busy for a
 | Client | Used for | Limits |
 | --- | --- | --- |
 | `WindowsClaudeCloudStream` | `GET` on `https://claude.ai` message-stream paths only | 4 MiB line limit, eight-line buffer, 60 s idle, 24 h total |
-| `WindowsHTTPClient` | Claude web usage, Claude cloud polling, Remote Control catalogs, Claude OAuth usage | Claude web usage: 30 s request, 33 s total, 32 MiB body; cloud polling: 12 s and 15 s. Remote Control: 8 s and 10 s, 512 KiB. Claude OAuth usage: 30 s and 33 s, 2 MiB |
+| `WindowsHTTPClient` | Claude web usage, Claude cloud polling, Claude OAuth usage for WSL profiles | Claude web usage: 30 s request, 33 s total, 32 MiB body; cloud polling: 12 s and 15 s. Claude OAuth usage: 30 s and 33 s, 2 MiB |
 
 Rules both clients keep:
 
@@ -82,6 +124,7 @@ Helper commands run through swift-subprocess 1.0.2; launching a task's host appl
 - Short commands (WSL list and probes, SSH probes, Codex progress setup, Claude hook setup) use `WindowsSubprocess.capture`. It bounds stdout and gives the child two `NUL` descriptors that the engine opens once.
 - Do not pass `.none` input or `.discarded` output on Windows. swift-subprocess then opens `NUL` through the C runtime on every run and never releases the descriptor; the 30-second WSL discovery once exhausted the runtime's 8,192 descriptors in about 15 hours and stopped the engine. `WindowsSubprocessTests` checks that captures keep no descriptors.
 - Long-running helpers (Codex app-server, SSH and WSL helpers) stream `.sequence` output through `WindowsCodexProcess`.
+- Codex hook setup and trust checks, progress reporter registration, and Dot plugin setup allow 30 seconds for each app-server reply. The first request can include a cold start or a network call.
 
 ### WSL discovery
 
@@ -158,7 +201,9 @@ The package ships the official CPython embeddable runtime for its architecture, 
 - For Codex, the folder name also carries the first 12 hex digits of the reporter's SHA-256. Store Codex can prefer a private AppData copy at the previous path, so a reporter change needs a new path.
 - WorkBuddy trusts a command by its path and arguments, so its reporter lives in the Python-only folder and is replaced in place. Python reads the script and closes it before it runs, so a running reporter doesn't block the replacement. A Pacer update then keeps WorkBuddy's trust; only a new Python pin changes the command.
 
-**Ownership.** The root and each version folder carry a `.pacer-owned.json` marker; an unmarked non-empty folder is never taken over. Files are checked by handle for owner, reparse points and hard links before any write or truncation. The owner must be the current user's SID, or BUILTIN\Administrators only when the token is elevated with that group enabled. Locks are a Windows mutex with a 30-second wait: Codex's and WorkBuddy's reporters prepare the runtime together on the first start after an update, and a setup that still fails is retried every ten minutes.
+**Ownership.** The root and each version folder carry a `.pacer-owned.json` marker; an unmarked non-empty folder is never taken over. Files are checked by handle for owner, reparse points and hard links before any write or truncation. The owner must be the current user's SID, or BUILTIN\Administrators only when the token is elevated with that group enabled.
+
+Codex and WorkBuddy can prepare the runtime at the same time after an update. The Windows mutex has a 30-second timeout. The engine gives the helper eight seconds to prepare a reporter. Every ten minutes the engine retries Codex and local harness progress setups that still have a `failed` status.
 
 **Hook command.** Claude Code runs hooks through Git Bash, or PowerShell when Git Bash is missing, so the command is chosen in this order:
 
@@ -204,3 +249,30 @@ Shell, in a screen slot of its own: build `windows/Tests/BackdropTests/Pacer.Bac
 The engine compares snapshots at display precision: clock-derived percents and the wallet hand at 0.1, amounts at 0.01, and a reading's reference time not at all, so a source callback that changes nothing visible sends no frame. Codex Desktop is looked for by checking that its `codex-ipc` pipe exists (without connecting) before any package query or connection; a closed Desktop costs one lookup per discovery tick. Provider installation is detected at most every ten minutes, and at once when settings change.
 
 `QuotaScheduleChecks`, `IdleSchedulingChecks`, `OcclusionPolicyChecks`, `OcclusionSchedulingChecks` and `EngineSnapshotEmissionTests` guard the idle rules in CI. The shell's rules are in [Windows shell development](windows-shell.md#idle-rendering).
+
+### Measuring the Windows worker pool
+
+Use Python 3.14 or later and an engine folder containing its runtime DLLs and resource bundles. Run each build separately. These commands measure ambient wait-chain latency, observe a process by PID, run a local workload, and check idle CPU with an empty profile.
+
+```powershell
+$engine = 'windows/Desktop/bin/Release/net10.0-windows/Engine/PacerEngine.exe'
+python scripts/windows/check-engine-census.py --probe
+$enginePid = Read-Host 'PID of the engine to observe'
+python scripts/windows/check-engine-census.py --pid $enginePid --output output/issue-327/observed.json
+python scripts/windows/check-engine-census.py --engine $engine --output output/issue-327/workload.json
+python scripts/windows/check-engine-census.py --engine $engine --scenario idle --seconds 90 --warmup 5 --output output/issue-327/idle-windows.json
+python scripts/windows/check-engine-census.py --engine $engine --scenario heavy --seconds 90 --warmup 5 --output output/issue-327/heavy-windows.json
+python scripts/windows/check-engine-idle.py --engine $engine --isolated --output output/issue-327/idle.json
+```
+
+The workload starts a new engine in read-only diagnostic mode, with a temporary profile, AppData and provider homes. The first scan starts with 32 synthetic Codex rollouts. The fixture updates one rollout, a DeepSeek log and the WorkBuddy and Antigravity SQLite databases every three seconds. SSH, WSL and Durable are off. The develop engine binds Claude's shared telemetry port even in diagnostic mode, so both builds omit Claude here. `WindowsTelemetryTests` exercises its sockets on a private ephemeral port.
+
+The sampler reports one-second intervals. By default the average covers minutes 1 through 11 after launch. CPU percentages use one logical core as the denominator. The Windows 6.4.2 binary runs the manager loop on the user-interactive overcommit root. The sampler attributes its CPU only when one candidate thread survives the whole window. It also recognizes a separately named manager root. `managerKernelMsPerSecond` includes the thread's other kernel work.
+
+`managerEverySecondPeakPercent` gives the highest percentage of one core the manager spent in the kernel in every sample of any 5, 10 or 20 consecutive one-second intervals, including warmup.
+
+With `--engine`, `processKernelPeakPercent` gives the highest process kernel CPU over complete 2, 4, 6, 10 and 20 second windows. The two series start at process launch and receipt of the first snapshot. These peaks include the warmup. The probe reads cumulative kernel time about every 250 ms and at the first snapshot, and interpolates between readings. `processKernelSamples` keeps the readings in 100 ns ticks. A null peak means the run was too short for that window.
+
+The idle scenario starts with empty homes. The heavy scenario seeds 256 Codex rollouts, 256 DeepSeek turn frames and 256 sessions in each SQLite database before launching the engine. It then updates all four providers every 250 ms. The JSON holds counts and timings only.
+
+`namedRootWorkers` counts threads named for the six non-overcommit QoS roots, including idle workers. `byNamedRootWorkers` gives the time spent at each observed pool size and the corresponding manager CPU cost. Queue occupancy and individual census calls require a trace. The JSON also records first snapshot and first task times, memory, shutdown, and gaps between snapshots. The ambient probe times nine WCT calls on a sleeping thread in the probe process.

@@ -2,12 +2,8 @@ import Foundation
 
 enum SessionLogProbe {
     // Only sanitized lifecycle and counters leave the remote host.
-    static let library = CodexSessionOrigin.python + "\n" + #"""
-    import base64, datetime, json, math, pathlib, re, sqlite3, sys, time, uuid
-    home = pathlib.Path(base64.b64decode(sys.argv[1]).decode()).expanduser()
-    cursors = {}
-    headers = {}
-    titles = {}
+    static let projection = CodexSessionOrigin.python + "\n" + #"""
+    import base64, datetime, json, math, pathlib, re, sys, time, uuid
     # datetime.fromisoformat is unavailable on Python 3.6 SSH hosts. Parse
     # the log's ISO timestamp identically on every supported interpreter.
     timestamp_pattern=re.compile(r'^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?$')
@@ -83,6 +79,22 @@ enum SessionLogProbe {
                 role=sub.get('other') if isinstance(sub,dict) else None
                 if sub=='review' or isinstance(sub,dict) and 'review' in sub:q['source']={'subagent':'review'}
                 elif isinstance(role,str):q['source']={'subagent':{'other':role[:80]}}
+                elif q.get('parent_thread_id') and isinstance(sub,dict):
+                    spawn=sub.get('thread_spawn',sub.get('threadSpawn'))
+                    if isinstance(spawn,dict):
+                        display={}
+                        for key in ('agent_role',):
+                            word=spawn.get(key,p.get(key))
+                            if isinstance(word,str) and len(word.encode('utf-8','replace'))<=48 and re.fullmatch(r'[\w-]+',word):display[key]=word
+                        path=spawn.get('agent_path',p.get('agent_path'))
+                        leaf=path.rsplit('/',1)[-1] if isinstance(path,str) else None
+                        if leaf and re.fullmatch(r'[a-z0-9_]{1,64}',leaf):display['agent_path']=leaf
+                        q['source']={'subagent':{'thread_spawn':display}}
+        elif outer == 'compacted':
+            if 'turn_id' in p:
+                turn=progress_id(p['turn_id'])
+                if not turn:return None
+                q['turn_id']=turn
         elif outer == 'turn_context':
             for k in ('turn_id','model'):
                 if isinstance(p.get(k),str): q[k] = p[k][:256]
@@ -91,6 +103,13 @@ enum SessionLogProbe {
             if root:q['root_turn_id']=root
         elif outer == 'event_msg' and kind == 'item_completed':
             item=p.get('item') or {}
+            if isinstance(item,dict) and item.get('type') == 'ContextCompaction':
+                turn=progress_id(p.get('turn_id'));thread=progress_id(p.get('thread_id'))
+                if not turn or not thread:return None
+                q={'type':kind,'thread_id':thread,'turn_id':turn,'item':{'type':'ContextCompaction'}}
+                start=p.get('started_at_ms')
+                if type(start) is int and 0<start<=2**63-1:q['started_at_ms']=start
+                return {'timestamp':str(o.get('timestamp',''))[:80], 'type':outer,'payload':q}
             if progress_item(item):
                 percent=progress_item_value(item);tid=progress_id(p.get('thread_id'));turn=progress_id(p.get('turn_id'))
                 if percent is None or not tid or not turn:return None
@@ -116,9 +135,7 @@ enum SessionLogProbe {
                 attribution=p.get('turn_attribution');root=progress_id(p.get('root_turn_id'))
                 if not root and isinstance(attribution,dict):root=progress_id(attribution.get('root_turn_id'))
                 if root:q['root_turn_id']=root
-            if kind == 'thread_settings_applied':
-                try:q['thread_id']=str(uuid.UUID(p.get('thread_id')))
-                except (ValueError,TypeError,AttributeError):return None
+            if kind == 'thread_settings_applied' and 'thread_id' not in p:return None
             if kind == 'task_complete':
                 error=p.get('error')
                 if isinstance(error,dict) and isinstance(error.get('message'),str):q['hasTerminalError']=True
@@ -126,14 +143,17 @@ enum SessionLogProbe {
                     value=p.get(k)
                     if isinstance(value,(int,float)) and not isinstance(value,bool) and 0<=value<=3600000:q[k]=value
             if kind == 'token_count':
-                total = (p.get('info') or {}).get('total_token_usage') or {}
-                output = total.get('output_tokens')
-                if isinstance(output,int) and output >= 0:
-                    q['info'] = {'total_token_usage':{'output_tokens':output}}
-                    last=(p.get('info') or {}).get('last_token_usage') or {}
-                    if isinstance(last.get('output_tokens'),int):
-                        q['info']['last_token_usage']={'output_tokens':last['output_tokens']}
-                        if isinstance(last.get('reasoning_output_tokens'),int):q['info']['last_token_usage']['reasoning_output_tokens']=last['reasoning_output_tokens']
+                info=p.get('info')
+                if isinstance(info,dict):
+                    clean={}
+                    for key,fields in [('total_token_usage',('output_tokens',)),('last_token_usage',('total_tokens','output_tokens','reasoning_output_tokens'))]:
+                        usage=info.get(key)
+                        if isinstance(usage,dict):
+                            counts={k:usage[k] for k in fields if type(usage.get(k)) is int and 0<=usage[k]<=2**63-1}
+                            if counts:clean[key]=counts
+                    window=info.get('model_context_window')
+                    if type(window) is int and 0<window<=2**63-1:clean['model_context_window']=window
+                    if clean:q['info']=clean
         elif outer == 'event_msg' and kind == 'thread_goal_updated':
             goal=goal_fields(p.get('goal'));tid=progress_id(p.get('threadId'))
             if not goal or not tid:return None
@@ -144,7 +164,7 @@ enum SessionLogProbe {
                 q['turnId']=turn
         elif outer == 'token_usage_record':
             usage=p.get('usage') or {}
-            if not isinstance(usage,dict) or not isinstance(usage.get('output_tokens'),int) or isinstance(usage.get('output_tokens'),bool) or usage['output_tokens']<0:return None
+            if not isinstance(usage,dict) or type(usage.get('output_tokens')) is not int or not 0<=usage['output_tokens']<=2**63-1:return None
             for k in ('response_id','thread_id','turn_id'):
                 if not isinstance(p.get(k),str) or not p[k] or len(p[k])>256:return None
                 q[k]=p[k]
@@ -169,66 +189,88 @@ enum SessionLogProbe {
                     if not progress_id(turn):return None
                     q['turn_id']=turn
         else: return None
+        if 'thread_id' in p and (outer in ('turn_context','compacted','event_msg') or q.get('type') in ('pacer_progress_call','pacer_progress_result')):
+            try:q['thread_id']=str(uuid.UUID(p['thread_id']))
+            except (ValueError,TypeError,AttributeError):return None
         return {'timestamp':str(o.get('timestamp',''))[:80], 'type':outer, 'payload':q}
+    def delegation_uuid(v):
+        try:return str(uuid.UUID(v)) if isinstance(v,str) and len(v)==36 else None
+        except ValueError:return None
+    DELEGATION_EFFORTS=('none','minimal','low','medium','high','xhigh','max','ultra')
+    def delegation_model(value):
+        return isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,79})?',value)
+    def delegated_record(record):
+        # The regular reader also carries names and directories. Executor rows
+        # keep only typed identifiers, timing, classification and counters.
+        if not record or timestamp_ms(record.get('timestamp')) is None:return None
+        outer=record['type'];p=record['payload'];q={}
+        if outer=='session_meta':
+            tid=delegation_uuid(p.get('id'))
+            if not tid:return None
+            q={'id':tid,'embedded':True,'ignoredSession':bool(p.get('ignoredSession')),'delegated':True}
+            parent=delegation_uuid(p.get('parent_thread_id'))
+            if parent:q['parent_thread_id']=parent
+            sub=p.get('source')
+            sub=sub.get('subagent') if isinstance(sub,dict) else None
+            if sub=='review':q['source']={'subagent':'review'}
+            if p.get('thread_source') in ('auto_review','guardian_review','autoreview') or isinstance(sub,dict) and sub.get('other') in ('guardian','autoreview','auto_review'):
+                q['thread_source']='auto_review'
+        else:
+            # All nested numeric objects below have already passed sanitize().
+            for k in ('type','percent','accepted','usage','info','first_output_at_ms','duration_ms','time_to_first_token_ms',
+                      'hasTerminalError','first_output_latency_ms'):
+                if k in p:q[k]=p[k]
+            for k in ('turn_id','root_turn_id','thread_id','response_id','call_id'):
+                if k in p:
+                    if not progress_id(p[k]):return None
+                    q[k]=p[k]
+            if outer=='turn_context' or '_model_context' in p:
+                ctx=p.get('_model_context',p); model=ctx.get('model');effort=ctx.get('effort')
+                display={}
+                if delegation_model(model):display['model']=model
+                if effort in DELEGATION_EFFORTS:display['effort']=effort
+                if '_model_context' in p:q['_model_context']=display
+                else:q.update(display)
+            if p.get('role')=='assistant':q['role']='assistant'
+        return {'timestamp':record['timestamp'],'type':outer,'payload':q}
     def parse(line):
         try: return sanitize(json.loads(line))
         except (ValueError,TypeError,AttributeError): return None
     def header(f):
         f.seek(0); return parse(f.readline(1024*1024))
-    def rollout_origin(path,tid=None):
-        try:
-            path=pathlib.Path(path).resolve()
-            if not str(path).startswith(str((home/'sessions').resolve())+'/') or path.suffix!='.jsonl':return None
-            with path.open('rb') as f:
-                first=f.readline(1024*1024);f.seek(0,2);size=f.tell()
-                f.seek(0);head=f.read(max(len(first),min(size,32768)))
-                rows=[first]+head.split(b'\n')[1:-1]
-                if size>len(first):
-                    offset=max(len(first),size-128*1024);f.seek(offset);tail=f.read(128*1024).split(b'\n')
-                    rows+=tail[1:] if offset>len(first) else tail
-            found=None;found_at=None
-            for line in rows:
-                if b'session_meta' not in line:continue
-                value=parse(line)
-                if value and value['type']=='session_meta':
-                    p=value['payload']
-                    if (tid is None or p.get('id','').lower()==tid.lower()) and (isinstance(p.get('embedded'),bool) or p.get('parent_thread_id')):
-                        at=timestamp_ms(value['timestamp'])
-                        if found_at is not None and at is not None and at<found_at:continue
-                        found=dict(p,embedded=p.get('embedded',False),ignoredSession=p.get('ignoredSession',False),_originTimestamp=value['timestamp']);found_at=at
-            return found
-        except (OSError,ValueError,TypeError):return None
-    origin_by_thread={}
-    def saved_thread_origin(tid,seen=None):
-        seen=set() if seen is None else seen
-        if tid in seen or len(seen)>=64:return None
-        seen.add(tid)
-        for candidate in candidates():
-            if not candidate.stem.lower().endswith(tid):continue
-            record=rollout_origin(candidate,tid)
-            if record is None:continue
-            classification={k:record[k] for k in ('embedded','ignoredSession')}
-            parent=parent_thread(record)
-            inherited=saved_thread_origin(parent,seen) if parent else None
-            if inherited is not None:classification=inherited
-            origin_by_thread[tid]=classification
-            if len(origin_by_thread)>1024:origin_by_thread.pop(next(iter(origin_by_thread)))
-            return classification
-        return origin_by_thread.get(tid)
-    def thread_origin(thread):
-        tid=thread.get('id')
-        record=None
-        classification=codex_origin(thread.get('originator'),thread.get('cwd'))
-        if isinstance(thread.get('path'),str):
-            record=rollout_origin(thread['path'],tid)
-            if record is not None:classification={k:record[k] for k in ('embedded','ignoredSession')}
-        parent=parent_thread(thread) or parent_thread(record or {})
-        inherited=saved_thread_origin(parent) if parent else None
-        if inherited is not None:classification=inherited
-        if isinstance(tid,str) and classification is not None:
-            origin_by_thread[tid]=classification
-            if len(origin_by_thread)>1024:origin_by_thread.pop(next(iter(origin_by_thread)))
-        return classification
+    def matching_meta(f,tid=None):
+        first=f.readline(1024*1024);f.seek(0,2);size=f.tell()
+        f.seek(0);head=f.read(max(len(first),min(size,32768)))
+        rows=[first]+head.split(b'\n')[1:-1]
+        if size>len(first):
+            offset=max(len(first),size-128*1024);f.seek(offset);tail=f.read(128*1024).split(b'\n')
+            rows+=tail[1:] if offset>len(first) else tail
+        found=None;found_at=None
+        for line in rows:
+            if b'session_meta' not in line:continue
+            value=parse(line)
+            if value and value['type']=='session_meta':
+                p=value['payload']
+                if (tid is None or p.get('id','').lower()==tid.lower()) and (isinstance(p.get('embedded'),bool) or p.get('parent_thread_id')):
+                    at=timestamp_ms(value['timestamp'])
+                    if found_at is not None and at is not None and at<found_at:continue
+                    found=dict(p,embedded=p.get('embedded',False),ignoredSession=p.get('ignoredSession',False),delegated=p.get('delegated',False),_originTimestamp=value['timestamp']);found_at=at
+        return found
+    # The records' own type fields; a tool's output quotes the same words with escapes.
+    TURN_BOUNDARIES=tuple(b'"type":'+space+b'"'+m+b'"' for m in (b'task_started',b'task_complete',b'turn_aborted',b'turn_context') for space in (b'',b' '))
+    BOUNDARY_OVERLAP=max(map(len,TURN_BOUNDARIES))-1
+    def turn_boundary(f,fragment,start,end):
+        # Whether the unread fragment and start..end hold a turn start, ending or
+        # context; bytes only, in 1 MiB steps. More than 8 MiB counts as one (LocalActivityReader).
+        if end-start>8*1024*1024 or any(m in fragment for m in TURN_BOUNDARIES):return True
+        carry=fragment[-BOUNDARY_OVERLAP:];f.seek(start)
+        while start<end:
+            chunk=f.read(min(1<<20,end-start))
+            if not chunk:return True
+            data=carry+chunk
+            if any(m in data for m in TURN_BOUNDARIES):return True
+            carry=data[-BOUNDARY_OVERLAP:];start+=len(chunk)
+        return False
     def anchor(f,size,thread_id=None):
         offset, floor, fragment = size, max(0,size-8*1024*1024), b''
         fallback=None;latest_turn=None;first_times={}
@@ -240,7 +282,7 @@ enum SessionLogProbe {
                     v = parse(line)
                     if not v or not v['payload'].get('turn_id'):continue
                     p=v['payload'];turn=p['turn_id']
-                    if p.get('type')=='item_completed' and p.get('thread_id')==thread_id:
+                    if p.get('type')=='item_completed' and 'first_output_at_ms' in p and p.get('thread_id')==thread_id:
                         reported=timestamp_ms(v['timestamp'])
                         if reported is None or p['first_output_at_ms']>reported:continue
                         if turn in first_times or len(first_times)<64:first_times[turn]=min(first_times.get(turn,p['first_output_at_ms']),p['first_output_at_ms'])
@@ -257,6 +299,50 @@ enum SessionLogProbe {
                         return v
             fragment = lines[0] if len(lines[0]) <= 1024*1024 else b''; offset=start
         return fallback
+    """#
+    static let library = projection + "\n" + #"""
+    import sqlite3
+    home = pathlib.Path(base64.b64decode(sys.argv[1]).decode()).expanduser()
+    cursors = {}
+    headers = {}
+    titles = {}
+    def rollout_origin(path,tid=None):
+        try:
+            path=pathlib.Path(path).resolve()
+            if not str(path).startswith(str((home/'sessions').resolve())+'/') or path.suffix!='.jsonl':return None
+            with path.open('rb') as f:return matching_meta(f,tid)
+        except (OSError,ValueError,TypeError):return None
+    origin_by_thread={}
+    def saved_thread_origin(tid,seen=None):
+        seen=set() if seen is None else seen
+        if tid in seen or len(seen)>=64:return None
+        seen.add(tid)
+        for candidate in candidates():
+            if rollout_thread(candidate.stem)!=tid.lower():continue
+            record=rollout_origin(candidate,tid)
+            if record is None:continue
+            classification={k:record[k] for k in ('embedded','ignoredSession','delegated')}
+            parent=parent_thread(record)
+            inherited=saved_thread_origin(parent,seen) if parent else None
+            if inherited is not None:classification=inherited
+            origin_by_thread[tid]=classification
+            if len(origin_by_thread)>1024:origin_by_thread.pop(next(iter(origin_by_thread)))
+            return classification
+        return origin_by_thread.get(tid)
+    def thread_origin(thread):
+        tid=thread.get('id')
+        record=None
+        classification=codex_origin(thread.get('originator'),thread.get('cwd'))
+        if isinstance(thread.get('path'),str):
+            record=rollout_origin(thread['path'],tid)
+            if record is not None:classification={k:record[k] for k in ('embedded','ignoredSession','delegated')}
+        parent=parent_thread(thread) or parent_thread(record or {})
+        inherited=saved_thread_origin(parent) if parent else None
+        if inherited is not None:classification=inherited
+        if isinstance(tid,str) and classification is not None:
+            origin_by_thread[tid]=classification
+            if len(origin_by_thread)>1024:origin_by_thread.pop(next(iter(origin_by_thread)))
+        return classification
     def candidates():
         paths = set(cursors)
         titles.clear()
@@ -289,13 +375,16 @@ enum SessionLogProbe {
     def snapshot(excluding=()):
         rows=[]; selected=[]
         paths=candidates();parents={}
+        # A reverted thread keeps its earlier rollout beside the current one (#259);
+        # candidates are newest first, so only the current one reports the thread.
+        seen=set();paths=[p for p in paths if not (rollout_thread(p.stem) in seen or seen.add(rollout_thread(p.stem)))]
         # Classify the bounded candidate set before spending reader/watch slots,
         # including a child that sorts ahead of its excluded parent.
         for p in paths:
             try:
-                record=rollout_origin(p)
+                record=rollout_origin(p,rollout_thread(p.stem))
                 if record is not None and isinstance(record.get('id'),str):
-                    tid=record['id'];origin_by_thread[tid]={k:record[k] for k in ('embedded','ignoredSession')}
+                    tid=record['id'];origin_by_thread[tid]={k:record[k] for k in ('embedded','ignoredSession','delegated')}
                     if record.get('parent_thread_id'):parents[tid]=record['parent_thread_id']
             except OSError:pass
         for _ in range(64):
@@ -306,7 +395,7 @@ enum SessionLogProbe {
         while len(origin_by_thread)>1024:origin_by_thread.pop(next(iter(origin_by_thread)))
         for p in paths:
             if len(selected)>=32: break
-            if p.stem[-36:].lower() in excluding:
+            if rollout_thread(p.stem) in excluding:
                 selected.append(p);continue
             try:
                 stat=p.stat()
@@ -315,15 +404,19 @@ enum SessionLogProbe {
                     cached=headers.get(p)
                     meta=cached[1] if cached and cached[0]==stat.st_ino else header(f)
                     headers[p]=(stat.st_ino,meta)
+                    file_thread=rollout_thread(p.stem)
+                    if meta and meta['payload'].get('id','').lower()!=file_thread:
+                        actual=rollout_origin(p,file_thread)
+                        if actual:meta={'type':'session_meta','timestamp':actual.pop('_originTimestamp'),'payload':actual}
                     if meta:
                         q=meta['payload'];source=q.get('source')
                         latest=rollout_origin(p,q.get('id'))
                         if latest is not None:
-                            q.update({k:latest[k] for k in ('embedded','ignoredSession')})
+                            q.update({k:latest[k] for k in ('embedded','ignoredSession','delegated')})
                             meta['timestamp']=latest['_originTimestamp']
                         classification=origin_by_thread.get(q.get('id'))
                         if classification:q.update(classification)
-                        if isinstance(q.get('id'),str) and isinstance(q.get('embedded'),bool):origin_by_thread[q['id']]={k:q[k] for k in ('embedded','ignoredSession')}
+                        if isinstance(q.get('id'),str) and isinstance(q.get('embedded'),bool):origin_by_thread[q['id']]={k:q[k] for k in ('embedded','ignoredSession','delegated')}
                         if q.get('ignoredSession') is True:continue
                         sub=source.get('subagent',source.get('subAgent')) if isinstance(source,dict) else None
                         role=sub.get('other') if isinstance(sub,dict) else None
@@ -331,12 +424,18 @@ enum SessionLogProbe {
                     selected.append(p); old=cursors.get(p); reset=old is None or old[0]!=stat.st_ino or old[1]>stat.st_size
                     offset=0 if reset else old[1]; fragment=b'' if reset else old[2]
                     budget=512*1024 if reset else 128*1024; gap=stat.st_size-offset>budget
+                    thread=(meta.get('payload')or{}).get('id') if meta else None
+                    turn=None if reset else old[4]
                     records=[]
-                    if reset or gap:
+                    # Skipping a large append keeps the known turn when nothing appended
+                    # since starts, ends or sets a turn; otherwise it restarts from an anchor.
+                    if gap and not reset and turn is not None and not turn_boundary(f,fragment,offset,stat.st_size):
+                        offset=max(0,stat.st_size-budget); fragment=b''
+                    elif reset or gap:
                         if meta: records.append(meta)
-                        seed=anchor(f,stat.st_size,(meta.get('payload')or{}).get('id') if meta else None)
+                        seed=anchor(f,stat.st_size,thread)
                         if seed: records.append(seed)
-                        offset=max(0,stat.st_size-budget); fragment=b''; reset=True
+                        offset=max(0,stat.st_size-budget); fragment=b''; reset=True; turn=None
                     prelude_count=len(records)
                     f.seek(offset); data=f.read(budget); fragment+=data; offset+=len(data)
                     if gap:
@@ -346,9 +445,17 @@ enum SessionLogProbe {
                     for line in lines:
                         v=parse(line)
                         if v: records.append(v)
+                    for v in records:
+                        q=v.get('payload') if isinstance(v,dict) else None
+                        if isinstance(q,dict) and isinstance(q.get('turn_id'),str) and (not isinstance(q.get('thread_id'),str) or not thread or q['thread_id'].lower()==thread.lower()):turn=q['turn_id']
                     if len(fragment)>1024*1024: fragment=b''
-                    cursors[p]=(stat.st_ino,offset,fragment,meta)
-                    rows.append({'id':p.name,'title':titles.get(p),'reset':reset,'partial':gap,'preludeCount':prelude_count,'records':records})
+                    cursors[p]=(stat.st_ino,offset,fragment,meta,turn)
+                    delegated=origin_by_thread.get(file_thread,{}).get('delegated') is True or bool(meta and meta['payload'].get('delegated'))
+                    if delegated:
+                        projection=[delegated_record(r) for r in records]
+                        prelude_count=sum(r is not None for r in projection[:prelude_count])
+                        records=[r for r in projection if r is not None]
+                    rows.append({'id':(file_thread if delegated else p.name),'title':None if delegated else titles.get(p),'reset':reset,'partial':gap,'preludeCount':prelude_count,'records':records})
             except OSError: continue
         for p in list(cursors):
             if p not in selected: del cursors[p]

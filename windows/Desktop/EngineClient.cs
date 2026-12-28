@@ -13,9 +13,16 @@ namespace CodexPacer.Windows;
 internal sealed class EngineClient : IAsyncDisposable
 {
     private const int Version = 1, MaximumFrame = 1024 * 1024;
+    // These requests carry JSON inside strings. Escape quotes once so the largest bars fit the pipe.
+    private static readonly JsonSerializerOptions ShellWire = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
     private readonly CancellationTokenSource lifetime = new();
-    private readonly SemaphoreSlim writing = new(1, 1);
+    private readonly EngineCommandWriter writer;
+    // How long a command frame may wait on a full stdin pipe before the engine
+    // counts as stuck. Longer than a command's deadline: a caller gives up
+    // waiting at its deadline, but the engine is stopped only when its input
+    // stays blocked, because an engine that stops early is not restarted.
+    private static readonly TimeSpan StalledInput = TimeSpan.FromSeconds(60);
     private SynchronizationContext? callbacks;
     private void Publish(Action action)
     {
@@ -49,23 +56,31 @@ internal sealed class EngineClient : IAsyncDisposable
     private readonly HashSet<string> harnessModules = new(StringComparer.Ordinal);
     internal EngineSnapshot? LatestSnapshot => Volatile.Read(ref latestSnapshot);
     internal bool IsInitialized => initialized;
+    internal bool DemoAlertSound { get; private set; }
     internal int? ProcessId => process?.Id;
     /// <summary>True when this engine was started with its low addresses reserved; see <see cref="EngineLaunch"/>.</summary>
     internal bool IsAddressGuarded => launched?.Guarded == true;
     internal bool IsConnectionClosed => disposing || connectionClosed;
     internal event Action<EngineSnapshot>? Snapshot;
+    internal event Action? TaskAlertSound;
     internal event Action<string>? Status;
     internal event Action<EngineHostRequest>? HostRequest;
     internal event Action<EngineHostRequest>? ClaudeHostRequest;
 
-    internal EngineClient(TimeSpan? commandTimeout = null) => this.commandTimeout = commandTimeout ?? TimeSpan.FromSeconds(15);
+    internal EngineClient(TimeSpan? commandTimeout = null)
+    {
+        this.commandTimeout = commandTimeout ?? TimeSpan.FromSeconds(15);
+        writer = new(this.commandTimeout > StalledInput ? this.commandTimeout : StalledInput, lifetime.Token,
+            () => { connectionClosed = true; job?.Dispose(); });
+    }
 
-    internal async Task StartAsync(string executable, bool demo, string language, object? configuration = null, bool referenceFixture = false, bool claudeWebFixture = false, bool readOnlyDiagnostics = false, Guid? notificationQa = null, string? claudeRuntimeRoot = null, string? codexProgressRuntimeRoot = null, EngineCrashLog? crashLog = null, bool? addressGuard = null)
+    internal async Task StartAsync(string executable, bool demo, string language, object? configuration = null, bool referenceFixture = false, bool claudeWebFixture = false, bool readOnlyDiagnostics = false, Guid? notificationQa = null, string? claudeRuntimeRoot = null, string? codexProgressRuntimeRoot = null, EngineCrashLog? crashLog = null, bool? addressGuard = null, bool demoSubagents = false, bool demoAntigravity = false, bool demoAntigravityGuide = false, string? demoAlert = null, bool kernelTimeFixture = false, bool demoCodexWindows = false, bool demoAlertSound = false)
     {
         if (process != null) throw new InvalidOperationException("Engine already started.");
         this.crashLog = crashLog;
         callbacks = SynchronizationContext.Current;
         if (referenceFixture && !demo) throw new ArgumentException("Reference fixtures require demo mode.");
+        if (kernelTimeFixture && !referenceFixture) throw new ArgumentException("The kernel time fixture requires offline reference inputs.");
         if (claudeWebFixture && (!demo || !referenceFixture)) throw new ArgumentException("Claude web fixtures require the offline reference mode.");
         if (notificationQa != null && (!demo || !referenceFixture)) throw new ArgumentException("Notification fixtures require offline reference inputs.");
         executable = Path.GetFullPath(executable);
@@ -78,7 +93,15 @@ internal sealed class EngineClient : IAsyncDisposable
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = new UTF8Encoding(false, true)
         };
         if (demo) start.ArgumentList.Add("--demo");
+        if (demo && demoSubagents) start.ArgumentList.Add("--demo-subagents");
+        if (demo && demoCodexWindows) start.ArgumentList.Add("--demo-codex-windows");
+        DemoAlertSound = demo && demoAlertSound;
+        if (DemoAlertSound) start.ArgumentList.Add("--demo-alert-sound");
+        if (demo && demoAlert != null) { start.ArgumentList.Add("--demo-alert"); start.ArgumentList.Add(demoAlert); }
+        if (demo && demoAntigravity) start.ArgumentList.Add("--demo-antigravity");
+        if (demo && demoAntigravityGuide) start.ArgumentList.Add("--demo-antigravity-guide");
         if (referenceFixture) start.ArgumentList.Add("--reference-fixture");
+        if (kernelTimeFixture) start.ArgumentList.Add("--kernel-time-fixture");
         if (claudeWebFixture) start.ArgumentList.Add("--claude-web-fixture");
         if (readOnlyDiagnostics) start.ArgumentList.Add("--read-only-diagnostics");
         if (notificationQa is Guid qa) { start.ArgumentList.Add("--notification-qa"); start.ArgumentList.Add(qa.ToString("D")); }
@@ -103,10 +126,8 @@ internal sealed class EngineClient : IAsyncDisposable
         // Swift Foundation on Windows reports GMT as the current zone, so local
         // days (Codex log folders, daily budgets, reset times) need the user's zone.
         if (!referenceFixture)
-        {
-            var zone = EngineTimeZone.Argument(TimeZoneInfo.Local, DateTimeOffset.UtcNow);
-            start.ArgumentList.Add(zone.Flag); start.ArgumentList.Add(zone.Value);
-        }
+            foreach (string argument in EngineTimeZone.Arguments(TimeZoneInfo.Local, DateTimeOffset.UtcNow, EngineTimeZone.Region()))
+                start.ArgumentList.Add(argument);
         job = new OwnedJob();
         try
         {
@@ -177,20 +198,13 @@ internal sealed class EngineClient : IAsyncDisposable
         byte[] frame = JsonSerializer.SerializeToUtf8Bytes(new
         {
             protocolVersion = Version, id, method, @params = parameters, supportsHarnessModules = true
-        });
+        }, method is "projectCompactBar" or "validatePreferences" ? ShellWire : null);
         if (frame.Length > 64 * 1024) throw new EngineCommandException("commandLimit");
         var response = new TaskCompletionSource<JsonElement?>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!pending.TryAdd(id, response)) throw new InvalidOperationException("Duplicate engine command.");
         try
         {
-            await writing.WaitAsync(deadline.Token).ConfigureAwait(false);
-            try
-            {
-                await input.WriteAsync(frame, deadline.Token).ConfigureAwait(false);
-                await input.WriteAsync(new byte[] { 10 }, deadline.Token).ConfigureAwait(false);
-                await input.FlushAsync(deadline.Token).ConfigureAwait(false);
-            }
-            finally { writing.Release(); }
+            await writer.WriteAsync(input, frame, deadline.Token).ConfigureAwait(false);
             return await response.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!lifetime.IsCancellationRequested && !cancellation.IsCancellationRequested) { throw new IOException("The engine did not acknowledge the command within its deadline."); }
@@ -275,6 +289,10 @@ internal sealed class EngineClient : IAsyncDisposable
         if (root.GetProperty("protocolVersion").GetInt32() != Version) throw new InvalidDataException("Protocol version mismatch.");
         switch (root.GetProperty("type").GetString())
         {
+            case "taskAlertSound":
+                if (!ready.Task.IsCompletedSuccessfully) throw new InvalidDataException("Task alert sound before handshake.");
+                Publish(() => TaskAlertSound?.Invoke());
+                break;
             case "hostRequest":
             case "hostCancel":
                 string? operation = root.GetProperty("operation").GetString();
@@ -328,6 +346,8 @@ internal sealed class EngineClient : IAsyncDisposable
             throw new InvalidDataException("Incomplete snapshot.");
         if (snapshot.Sequence <= sequence) throw new InvalidDataException("Out-of-order snapshot.");
         sequence = snapshot.Sequence;
+        if (snapshot.AlertPalette == null && latestSnapshot?.AlertPalette is { } palette)
+            snapshot = snapshot with { AlertPalette = palette };
         Volatile.Write(ref latestSnapshot, snapshot);
         Publish(() => Snapshot?.Invoke(snapshot));
     }

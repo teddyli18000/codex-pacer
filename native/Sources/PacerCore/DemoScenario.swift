@@ -2,13 +2,14 @@ import Foundation
 
 /// Synthetic event/usage fixtures. Never connects to Codex or reads user data.
 public enum DemoTaskStage: Int, CaseIterable {
-    case thinking, tool, responding, completed
+    case thinking, tool, responding, completed, compacting
     public var label: String {
         switch self {
         case .thinking: return L10n.text("demo.thinking")
         case .tool: return L10n.text("demo.tool")
         case .responding: return L10n.text("activity.responding")
         case .completed: return L10n.text("activity.turn_finished")
+        case .compacting: return L10n.text("activity.compacting_context")
         }
     }
 }
@@ -16,7 +17,7 @@ public enum DemoTaskStage: Int, CaseIterable {
 public enum DemoScenario {
     /// Codex is a weekly-only Pro sample with banked resets; Claude reports
     /// both its 5-hour and 7-day windows.
-    public static func quota(_ provider: AgentProvider = .codex, at now: Date) -> [QuotaSnapshot] {
+    public static func quota(_ provider: AgentProvider = .codex, at now: Date, codexFiveHour: Bool = false) -> [QuotaSnapshot] {
         let reset = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0,
             of: now.addingTimeInterval(2 * 86400))!
         let start = reset.addingTimeInterval(-7 * 86400)
@@ -41,8 +42,9 @@ public enum DemoScenario {
                      "expiresAt": now.addingTimeInterval(12 * 3600).timeIntervalSince1970],
                     ["id": "demo-reset-2", "status": "available", "grantedAt": now.addingTimeInterval(-43200).timeIntervalSince1970,
                      "expiresAt": now.addingTimeInterval(36 * 3600).timeIntervalSince1970]]]
-            } else {
-                limits["primary"] = ["usedPercent": 19, "windowDurationMins": 300,
+            }
+            if provider != .codex || codexFiveHour {
+                limits["primary"] = ["usedPercent": provider == .codex ? 38 : 19, "windowDurationMins": 300,
                                      "resetsAt": now.addingTimeInterval(2 * 3600 + 40 * 60).timeIntervalSince1970]
             }
             wire["rateLimits"] = limits
@@ -54,8 +56,102 @@ public enum DemoScenario {
 
     public static func tasks(stage: DemoTaskStage, at now: Date) -> [SessionActivity] {
         [task(id: "00000000-0000-4000-8000-000000000001", name: L10n.text("demo.optimize"), stage: stage, at: now),
-         task(id: "00000000-0000-4000-8000-000000000002", name: L10n.text("demo.verify_remote"), stage: .tool, at: now,
+         task(id: "00000000-0000-4000-8000-000000000002", name: L10n.text("demo.verify_remote"), stage: stage == .compacting ? .completed : .tool, at: now,
               sourceID: "remote-ssh-discovered:demo", sourceName: "SSH")]
+    }
+
+    /// Three runnable sample conversations for the Mac alert capture.
+    package static func alertTasks(at now: Date) -> [SessionActivity] {
+        let samples: [(String, String, String?)] = [
+            ("00000000-0000-4000-8000-000000000001", "demo.optimize", nil),
+            ("00000000-0000-4000-8000-000000000002", "demo.verify_remote", "remote-ssh-discovered:demo"),
+            ("00000000-0000-4000-8000-000000000009", "demo.review_notes", nil)
+        ]
+        return samples.map { thread, title, host in
+            let provider = AgentProvider.codex, turn = "demo-turn"
+            var activity = SessionActivity(id: provider.activityID(sessionID: thread, sourceHostID: host),
+                sourceHost: host.map { _ in "SSH" }, sourceHostID: host, provider: provider, sessionID: thread)
+            activity.applyObservedTitle(L10n.text(title), project: nil)
+            activity.applyObservedTurn(.working(.tool), id: turn, started: now.addingTimeInterval(-192),
+                at: now.addingTimeInterval(-10), live: true, model: "gpt-6.1-sol", effort: "high")
+            for (id, tokens, start, end) in [("demo-response-1", 800, -192.0, -182.0), ("demo-response-2", 1120, -30.0, -15.0)] {
+                let response = ResponsePerformance(responseID: id, turnID: turn, outputTokens: tokens,
+                    startedAt: now.addingTimeInterval(start), completedAt: now.addingTimeInterval(end), source: .requestUsage)
+                SessionPerformanceUpdate(id: activity.id, turnID: turn, response: response,
+                    firstTokenLatency: nil, firstTokenReportedAt: nil)?.apply(to: &activity)
+            }
+            return activity
+        }
+    }
+
+    package enum WelcomeTaskState: String, CaseIterable {
+        case pending, estimated, background, needsYou, compacting, done
+    }
+
+    package static func welcomeTask(_ state: WelcomeTaskState, at now: Date) -> SessionActivity {
+        let turn = "welcome-turn"
+        let start = now.addingTimeInterval(-180)
+        var activity = SessionActivity(id: "welcome-" + state.rawValue, provider: .codex)
+        let observed: SessionActivity.ObservedTurnState = switch state {
+        case .pending: .working(.tool)
+        case .needsYou: .waiting(.approval)
+        case .done: .finished
+        default: .working(.thinking)
+        }
+        activity.applyObservedTitle(L10n.text("demo.optimize"), project: nil)
+        activity.applyObservedTurn(observed, id: turn, started: start, at: now, live: true, model: "gpt-6.1-sol", effort: "high")
+        let used: Int = switch state {
+        case .pending: 24_000
+        case .compacting: 80_000
+        default: 39_000
+        }
+        activity.context.measure(TaskContextLevel(used: used, capacity: 100_000, at: now))
+        if state != .pending { activity.reportProgress(state == .background ? 48 : 62, at: now, turnID: turn) }
+        if state == .background { activity.waitForBackground(kinds: ["shell"], wakeups: 1, at: now) }
+        if state == .compacting { activity.context.preCompact(turn: turn, at: now) }
+        if state == .estimated {
+            let response = ResponsePerformance(responseID: "welcome-response", turnID: turn, outputTokens: 607,
+                startedAt: now.addingTimeInterval(-10), completedAt: now, source: .requestUsage)
+            SessionPerformanceUpdate(id: activity.id, turnID: turn, response: response,
+                firstTokenLatency: nil, firstTokenReportedAt: nil)?.apply(to: &activity)
+        }
+        return activity
+    }
+
+    package static func helpFiveHourWarning(at now: Date) -> CompactWarningPresentation.Item? {
+        let window = QuotaWindow(id: "5h", usedPercent: 88, durationMinutes: 300, resetsAt: now.addingTimeInterval(3600))
+        let bucket = QuotaBucket(id: "claude", name: nil, plan: nil, windows: [window], credits: nil)
+        let snapshot = QuotaSnapshot(buckets: [bucket], capturedAt: now, accountScope: nil, resetCredits: nil)
+        return CompactWarningPresentation.items(enabled: [.claude], warnings: [.fiveHour], snapshots: [.claude: snapshot], now: now).first
+    }
+
+    /// A Claude task that finished after twelve minutes, beside the welcome
+    /// task in Help's demo of clearing ended tasks.
+    package static func helpEndedTask(at now: Date) -> SessionActivity {
+        let turn = "help-turn"
+        var activity = SessionActivity(id: "help-ended", provider: .claude)
+        activity.applyObservedTitle(L10n.text("demo.review_notes"), project: nil)
+        let start = now.addingTimeInterval(-720)
+        activity.applyObservedTurn(.working(.thinking), id: turn, started: start, at: now.addingTimeInterval(-10), live: true,
+                                   model: "claude-opus-5-5", effort: "high")
+        let response = ResponsePerformance(responseID: "help-response", turnID: turn, outputTokens: 416,
+            startedAt: now.addingTimeInterval(-20), completedAt: now.addingTimeInterval(-10), source: .requestUsage)
+        SessionPerformanceUpdate(id: activity.id, turnID: turn, response: response,
+            firstTokenLatency: nil, firstTokenReportedAt: nil)?.apply(to: &activity)
+        activity.applyObservedTurn(.finished, id: turn, started: start, at: now, live: true, model: "claude-opus-5-5", effort: "high")
+        return activity
+    }
+
+    /// Both Collapse & Expand previews show the same completed task and settled response.
+    package static func collapseExpandAlertTask(at now: Date) -> SessionActivity {
+        var activity = helpEndedTask(at: now).canonicalized()
+        if let turn = activity.turnID {
+            let response = ResponsePerformance(responseID: "preview-response", turnID: turn, outputTokens: 416,
+                startedAt: now.addingTimeInterval(-20), completedAt: now.addingTimeInterval(-10), source: .requestUsage)
+            SessionPerformanceUpdate(id: activity.id, turnID: turn, response: response,
+                firstTokenLatency: nil, firstTokenReportedAt: nil)?.apply(to: &activity)
+        }
+        return activity
     }
 
     /// A Claude task beside the Codex samples that follows the same stage, so
@@ -75,6 +171,7 @@ public enum DemoScenario {
         // Its self-reported estimate is drawn only while the progress ring is on:
         // none yet while thinking (the dashed ring), then 62%, then 100%.
         var activity = state.activities[0]
+        activity.context.measure(TaskContextLevel(used: 637_000, capacity: 1_000_000, at: now))
         if stage != .thinking {
             activity.reportProgress(stage == .completed ? 100 : 62, at: now.addingTimeInterval(-12), turnID: "demo-prompt")
         }
@@ -95,7 +192,7 @@ public enum DemoScenario {
         switch stage {
         case .thinking: coordinator = .running; threads[1] = thread(second, other, .idle)
         case .tool: coordinator = .running; threads[0] = thread(first, title, .needsInput, decisions: 1)
-        case .responding: break
+        case .responding, .compacting: break
         case .completed: threads[0] = thread(first, title, .resolved, ended: true)
         }
         func sessions(_ worker: ClaudeCloudSession.Worker) -> [String: ClaudeCloudSession] {
@@ -140,7 +237,55 @@ public enum DemoScenario {
                 record(0, .turnEnd(turn: 1, outcome: .completed), seq: 10)]
         }
         for value in records { state.consume(value, session: session, attaching: false, now: now) }
-        return state.activities[0]
+        var task = state.activities[0]
+        task.context.measure(TaskContextLevel(used: 118_100, capacity: 1_048_576, at: now))
+        return task
+    }
+
+    package static func antigravityTasks(at now: Date, requestsProgressApproval: Bool = true) -> HarnessActivity {
+        let start = now.addingTimeInterval(-65)
+        func task(_ index: Int, title: String, state: SessionActivity.ObservedTurnState) -> SessionActivity {
+            let session = String(format: "00000000-0000-4000-8000-%012d", 200 + index)
+            var value = SessionActivity.observedSession(provider: .antigravity, session: session, stage: .starting, at: start)
+            value.applyObservedTurn(state, id: "demo-turn", started: start, at: now, live: true, model: "Gemini", effort: "high")
+            value.applyObservedTitle(L10n.text(title), project: nil)
+            value.context.measure(TaskContextLevel(used: 61_000 * index, capacity: 512_000, at: now))
+            return value
+        }
+        let parent = task(1, title: "demo.optimize", state: .working(.tool))
+        var child = task(2, title: "demo.antigravity_reviewer", state: .working(.thinking))
+        child.updateParent(parent.threadID)
+        child.subagentDisplay = SubagentDisplay(role: L10n.text("demo.antigravity_reviewer"), typeName: nil)
+        let waiting = task(3, title: "demo.review_notes", state: .waiting(.approval))
+        var ended = task(4, title: "demo.cloud_changelog", state: .finished)
+        let response = ResponsePerformance(responseID: "demo-response", turnID: "demo-turn", outputTokens: 10000,
+            startedAt: start, completedAt: start.addingTimeInterval(50), source: .requestUsage)
+        SessionPerformanceUpdate(id: ended.id, turnID: "demo-turn", response: response, firstTokenLatency: 3,
+                                 firstTokenReportedAt: start.addingTimeInterval(3))?.apply(to: &ended)
+        var approval = PendingAttentionRequest(id: "demo-progress-approval", threadID: waiting.threadID!, sourceHostID: nil,
+            sourceName: nil, kind: .approval, detectedAt: now, provider: .antigravity)
+        approval.requestsProgressApproval = requestsProgressApproval
+        return HarnessActivity(activities: [parent, child, waiting, ended], requests: [approval], status: .ready)
+    }
+
+    package static func antigravityQuota(at now: Date) -> LocalHarnessQuotaState {
+        var state = LocalHarnessQuotaState()
+        for (hoursAgo, used) in [(36, 6.0), (12, 18.0), (0, 34.0)] {
+            let captured = now.addingTimeInterval(-Double(hoursAgo) * 3600)
+            let buckets = AntigravityQuotaGroup.allCases.map { group in
+                let windows = [("5h", 300), ("weekly", 10080)].map { period, minutes in
+                    QuotaWindow(id: "antigravity:" + group.rawValue + "-" + period,
+                        usedPercent: group == .gemini ? (minutes == 300 ? 19 : used) : 0,
+                        durationMinutes: minutes, resetsAt: group == .gemini
+                            ? (minutes == 300 ? captured.addingTimeInterval(7200) : now.addingTimeInterval(2 * 86400)) : nil)
+                }
+                return QuotaBucket(id: group.rawValue, name: group.name, plan: nil, windows: windows, credits: nil)
+            }
+            let reading = QuotaSnapshot(buckets: buckets, capturedAt: captured, accountScope: "demo", resetCredits: nil)
+            state.history.record(reading)
+            state.snapshot = reading
+        }
+        return state
     }
 
     static let demoWorkBuddySession = "00000000-0000-4000-8000-000000000006"
@@ -160,6 +305,7 @@ public enum DemoScenario {
            let update = SessionPerformanceUpdate(id: task.id, turnID: turnID, response: response, firstTokenLatency: nil, firstTokenReportedAt: nil) {
             update.apply(to: &task)
         }
+        task.context.measure(TaskContextLevel(used: 97_000, capacity: 256_000, at: now))
         task.setTurnCredits(stage == .completed ? 1.69 : 0.57, turnID: turnID)
         task.reportProgress(stage == .completed ? 100 : 45, at: now.addingTimeInterval(-10), turnID: turnID)
         return task
@@ -215,11 +361,16 @@ public enum DemoScenario {
     /// Bounded synthetic graph for native grouping/retained-rate UI acceptance.
     public static func subagentTasks(stage: DemoTaskStage, at now: Date) -> [SessionActivity] {
         let parent = "019a0000-0000-7000-8000-000000000101"
-        var result = [task(id: parent, name: L10n.text("demo.optimize"), stage: stage, at: now)]
+        var root = task(id: parent, name: L10n.text("demo.optimize"), stage: stage, at: now)
+        root.reportProgress(60, at: now, turnID: "demo-turn")
+        var result = [root]
         for index in 1...3 {
             var child = task(id: String(format: "019a0000-0000-7000-8000-%012d", 101 + index),
                 name: "Demo subagent", stage: stage, at: now)
-            child.updateParent(parent); result.append(child)
+            child.updateParent(parent)
+            child.context.measure(TaskContextLevel(used: 12_000 + index * 25_000, capacity: 112_000, at: now, codex: true))
+            child.reportProgress(index * 25 - 10, at: now, turnID: "demo-turn")
+            result.append(child)
         }
         return result
     }
@@ -252,6 +403,19 @@ public enum DemoScenario {
             if stage == .completed { events += [event("turn/completed", 0, ["status": "completed"])] }
         }
         stream.consume(["kind": "runtimeBatch", "events": events])
-        return stream.activities[0]
+        var activity = stream.activities[0]
+        let localUsage: Int = switch stage {
+        case .thinking: 185_000
+        case .tool: 265_000
+        case .responding: 104_000
+        case .completed: 116_000
+        case .compacting: 443_000
+        }
+        activity.context.measure(TaskContextLevel(used: sourceID == nil ? localUsage : 320_000, capacity: 486_400, at: eventTime, codex: true))
+        if stage == .compacting {
+            activity.reportProgress(62, at: eventTime.addingTimeInterval(-10), turnID: "demo-turn")
+            activity.context.preCompact(turn: "demo-turn", at: eventTime)
+        }
+        return activity
     }
 }

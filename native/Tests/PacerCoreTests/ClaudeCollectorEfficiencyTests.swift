@@ -14,11 +14,11 @@ class FakeInotify:
 class FixtureTailer(Tailer):
     def __init__(self,home):
         # Real temporary files; injected notifications, no real host/listener.
-        self.home=home;self.cursors={};self.watches={};self.dirty=set();self.scans=0
+        self.home=home;self.cursors={};self.watches={};self.dirty=set();self.scans=0;self.retained=set()
         self.fd,self.write_fd=os.pipe();os.set_blocking(self.fd,False)
         self.libc=FakeInotify();self.work=collections.Counter()
-    def entries(self,path,limit):
-        self.work['entries']+=1;return super().entries(path,limit)
+    def entries(self,path,directories=False):
+        self.work['entries']+=1;return super().entries(path,directories=directories)
     def modified(self,path):
         self.work['modified']+=1;return super().modified(path)
     def notify(self,path,mask,name=b''):
@@ -57,12 +57,57 @@ def finish(tailer):
         child.standardInput = FileHandle.nullDevice; child.standardOutput = stdout; child.standardError = stderr
         let pythonFixture = try PythonFixture.prepare(child); defer { pythonFixture.remove() }; try child.run()
         let timeout = DispatchWorkItem { if child.isRunning { child.terminate() } }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10, execute: timeout)
+        // Only a hang guard: this checks work counts, not time. A hosted Windows runner
+        // has taken 1 to 4 s to create the 1,024 fixture files, and once over 10 s.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60, execute: timeout)
         defer { timeout.cancel() }
         let data = stdout.fileHandleForReading.readDataToEndOfFile(); child.waitUntilExit()
         let error = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         XCTAssertEqual(child.terminationStatus, 0, error)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func testClaudeActivityPythonDiscoveryKeepsRecentAndTrackedTranscripts() throws {
+        let result = try evaluate(#"""
+with tempfile.TemporaryDirectory(prefix='pacer-claude-discovery-') as temporary:
+    home = pathlib.Path(temporary)
+    project = home / 'projects' / 'zz-old'
+    project.mkdir(parents=True)
+    now = time.time()
+    def log(path, modified):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'\n')
+        os.utime(path, (modified, modified))
+        return path
+    for i in range(270):
+        (project / ('directory-%d.jsonl' % i)).mkdir()
+        log(project / ('old-%d.jsonl' % i), now - 200)
+    target = log(project / 'zz-resumed.jsonl', now - 150)
+    hooks = log(home / 'pacer' / 'events.jsonl', now - 200)
+    os.utime(project, (now - 300, now - 300))
+    for i in range(260):
+        log(home / 'projects' / ('new-%d' % i) / 'other.jsonl', now - 100)
+    tailer = FixtureTailer(home)
+    try:
+        tailer.discover()
+        assert target not in tailer.cursors
+        with target.open('ab') as handle:
+            handle.write(b'\n')
+        tailer.discover()
+        assert target in tailer.cursors
+        assert project.stat().st_mtime < now - 200
+        tailer.retained = {'zz-resumed'}
+        for i in range(40):
+            log(project / 'zz-resumed' / 'subagents' / ('agent-%d.jsonl' % i), now + 100)
+        tailer.discover()
+        assert target in tailer.cursors
+        assert hooks in tailer.cursors
+        assert len(tailer.cursors) == 32
+        print(json.dumps({"cursors": len(tailer.cursors)}))
+    finally:
+        tailer.close()
+"""#)
+        XCTAssertEqual(result["cursors"] as? Int, 32)
     }
 
     func testKnownAppendReadsImmediatelyWithoutInventoryAndDiscoveryStillHandlesNewSourcesAndRotation() throws {
@@ -132,6 +177,34 @@ with tempfile.TemporaryDirectory(prefix='pacer-claude-efficiency-') as temporary
         XCTAssertEqual(result["stats"] as? Int, 0)
         XCTAssertEqual(result["cursorLimit"] as? Int, 32)
         XCTAssertEqual(result["creationRotationOverflowPassed"] as? Bool, true)
+    }
+
+    func testNewWorkflowRunAndItsFirstTranscriptTriggerDiscovery() throws {
+        let result = try evaluate(#"""
+with tempfile.TemporaryDirectory(prefix='pacer-workflow-') as temporary:
+    home=pathlib.Path(temporary);project=home/'projects'/'synthetic';session='fixture-session'
+    workflows=project/session/'subagents'/'workflows';workflows.mkdir(parents=True)
+    (project/(session+'.jsonl')).touch()
+    for n in range(17):
+        old=workflows/str(n);old.mkdir();os.utime(str(old),(100,100))
+    tailer=FixtureTailer(home)
+    try:
+        tailer.discover();finish(tailer)
+        run=workflows/'new-run';run.mkdir()
+        assert tailer.notify(workflows,0x100,b'new-run')
+        tailer.discover();assert run in tailer.watches.values()
+        for n in range(80):(run/('agent-%d.meta.json'%n)).touch()
+        agent=run/'agent-child.jsonl';agent.touch()
+        (run/'agent-child.meta.json').write_text(json.dumps({'agentType':'Explore','description':'Trace calls','unused':'PRIVATE'}))
+        assert tailer.notify(run,0x100,b'agent-child.jsonl')
+        tailer.discover()
+        row=next(r for r in finish(tailer) if r.get('subagentMeta'))
+        assert row['sessionId']=='child' and row['parentId']==session and 'PRIVATE' not in repr(row)
+        print(json.dumps(row))
+    finally:tailer.close()
+"""#)
+        XCTAssertEqual(result["agentType"] as? String, "Explore")
+        XCTAssertEqual(result["description"] as? String, "Trace calls")
     }
 
     func testOneDecodePerLineKeepsWrapperOutputOwnedStopAndPrivateContentOutOfCursorContext() throws {

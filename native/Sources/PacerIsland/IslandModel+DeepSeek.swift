@@ -14,19 +14,19 @@ extension DeepSeekBalanceSelection {
 
 @MainActor
 struct DeepSeekBalanceReadDependencies {
-    var web: @MainActor () async throws -> DeepSeekBalance = { try await DeepSeekWebBalanceReader().read() }
+    var web: (@MainActor () async throws -> DeepSeekBalance)?
     var apiKey: @MainActor () -> String? = { DeepSeekAPIKeyStore.read() }
     var api: @MainActor (String) async throws -> DeepSeekBalance = { try await DeepSeekAPIBalanceClient.read(key: $0) }
+
+    func readWeb() async throws -> DeepSeekBalance {
+        if let web { return try await web() }
+        return try await DeepSeekWebSessionStore.readBalance()
+    }
+    func cancelWeb() { if web == nil { DeepSeekWebSessionStore.cancelRead() } }
+    func clearWebCredential() { if web == nil { DeepSeekWebSessionStore.clearCredential() } }
 }
 
 typealias DeepSeekBalanceAttention = DeepSeekNoticePolicy
-
-/// Which providers draw the collapsed rings. Unset follows the modules:
-/// Codex and Claude first, DeepSeek in a free ring once it has a budget.
-enum QuotaRingSlot: Int, CaseIterable {
-    case outer, inner
-    var defaultsKey: String { self == .outer ? "quotaRingOuter" : "quotaRingInner" }
-}
 
 extension IslandModel {
     /// A low-balance line set in Pacer; unset follows the platform's alert line.
@@ -36,7 +36,6 @@ extension IslandModel {
     static let deepseekTurnCostKey = "deepseekShowsTurnCost"
     nonisolated static let deepseekDailyBudgetKey = "deepseekDailyBudget"
     nonisolated static let deepseekWeeklyBudgetKey = "deepseekWeeklyBudget"
-    /// `day` or `week`: which budget the collapsed ring shows.
     nonisolated static let deepseekRingPeriodKey = "deepseekRingPeriod"
     /// `balance` or `budget`. Budgets count only in budget mode; the amounts stay for the next switch.
     nonisolated static let deepseekModeKey = "deepseekMode"
@@ -78,6 +77,7 @@ extension IslandModel {
     /// Cancellation alone cannot stop a WebKit read from returning late.
     @discardableResult func cancelDeepSeekBalanceRead(stop: Bool = true) -> DeepSeekBalanceCoordinator? {
         flushDeepSeekHistory()
+        deepseekBalanceReads.cancelWeb()
         let previous = deepseekBalanceCoordinator; previous?.invalidateSource()
         deepseekBalanceCoordinator = nil; deepseekBalanceCoordinatorID = UUID(); deepseekCredentialInput = nil
         deepseekBalanceRequestID = nil
@@ -136,9 +136,6 @@ extension IslandModel {
     var deepseekAutomaticSpikeLimit: Double {
         deepseekUsage.ledger.automaticSpikeLimit(before: Calendar.current.startOfDay(for: now))
     }
-    var deepseekRingPeriod: DeepSeekBudgetPeriod.Kind {
-        defaults.string(forKey: Self.deepseekRingPeriodKey).flatMap(DeepSeekBudgetPeriod.Kind.init(rawValue:)) ?? .day
-    }
     /// The budget dial needs an amount in budget mode and the panel's Budget
     /// choice; otherwise the time dial shows.
     var deepseekShowsBudgetDial: Bool { panelOptions.showsBudgetDial(hasBudget: !deepseekBudgets.isEmpty) }
@@ -147,6 +144,9 @@ extension IslandModel {
     var deepseekPanelStyle: DeepSeekPanelStyle { .load(from: defaults) }
     var deepseekSpeedSource: DeepSeekSpeedSource {
         defaults.string(forKey: Self.deepseekSpeedSourceKey).flatMap(DeepSeekSpeedSource.init(rawValue:)) ?? .local
+    }
+    var deepseekRingPeriod: DeepSeekBudgetPeriod.Kind {
+        defaults.string(forKey: Self.deepseekRingPeriodKey).flatMap(DeepSeekBudgetPeriod.Kind.init(rawValue:)) ?? .day
     }
     var deepseekWallet: DeepSeekWallet {
         let inputs = DeepSeekWalletInputs(balance: deepseekBalance, connected: deepseekBalanceError == nil || deepseekBalance != nil,
@@ -164,26 +164,10 @@ extension IslandModel {
     /// The one collapsed alert, from the reminders that are on.
     var deepseekAlert: DeepSeekAlert? {
         guard isModuleEnabled(.deepseek) else { return nil }
-        let kinds = compactLayout.warnings
+        let kinds = activeCompactLayout.warnings
         return deepseekWallet.alert(lowBalance: kinds.contains(.lowBalance), spike: kinds.contains(.spendSpike), budget: kinds.contains(.budget))
     }
 
-    /// The providers in the collapsed rings, outer first. DeepSeek draws only with a budget.
-    var compactRingProviders: [AgentProvider] {
-        compactPresentation().rings.map(\.provider)
-    }
-    /// With no ring to draw for DeepSeek alone, the gauge shows the price clock.
-    var compactGaugeShowsPriceClock: Bool { compactPresentation().gaugeClock }
-    /// DeepSeek's value follows its ring: the budget left, else the balance.
-    var deepseekValueShowsBudget: Bool {
-        compactLayout.components.contains(.quotaGauge) && compactRingProviders.contains(.deepseek)
-    }
-    var deepseekCompactText: String {
-        if deepseekValueShowsBudget, let budget = deepseekWallet.ringBudget(prefer: deepseekRingPeriod) {
-            return DeepSeekWallet.compactRemaining(budget.remaining)
-        }
-        return deepseekBalance.map { DeepSeekWallet.compactAmount($0.total) } ?? "¥—"
-    }
     /// A DeepSeek task's spend today with its sub-agents, and how many there are.
     func deepseekTaskSpend(_ activity: SessionActivity) -> (spend: DeepSeekSpendLedger.TaskSpend, subagents: Int)? {
         guard activity.provider == .deepseek, let session = activity.threadID else { return nil }
@@ -207,7 +191,7 @@ extension IslandModel {
     /// Spend spikes and budget lines, after either the local estimate or the balance moves.
     func presentDeepSeekSpendNotices() {
         guard isModuleEnabled(.deepseek), !demo else { return }
-        let kinds = compactLayout.warnings
+        let kinds = activeCompactLayout.shownWarnings
         present(deepseekBalanceAttention.spendNotices(deepseekWallet, spike: kinds.contains(.spendSpike), budget: kinds.contains(.budget),
             snoozedUntil: deepseekSpikeSnoozedUntil, now: now))
     }
@@ -237,15 +221,6 @@ extension IslandModel {
         let elapsed = max(0, Int(now.timeIntervalSince(captured)))
         return elapsed < 10 ? L10n.text("quota.just_updated") : elapsed < 60 ? L10n.text("quota.seconds_ago", elapsed) : L10n.text("quota.minutes_ago", elapsed / 60)
     }
-    /// The strip's 20-point column: `¥86`, `¥8.4`, `¥1.2k`.
-    var compactStripWalletText: String {
-        if deepseekValueShowsBudget, let budget = deepseekWallet.ringBudget(prefer: deepseekRingPeriod) {
-            return DeepSeekWallet.compactRemaining(budget.remaining)
-        }
-        guard let total = deepseekBalance?.total else { return "¥—" }
-        return total < 10 ? String(format: "¥%.1f", total) : DeepSeekWallet.compactAmount(total)
-    }
-
     func startDeepSeekActivity() {
         guard isModuleEnabled(.deepseek), deepseekActivityTask == nil, !sleeping, !stopped, !demo else { return }
         let generation = deepseekGeneration, home = deepseekHome
@@ -284,10 +259,12 @@ extension IslandModel {
         guard isModuleEnabled(.deepseek), !sleeping, !stopped, !demo else { return }
         synchronizeDeepSeekBalanceSource()
         guard deepseekBalanceTask == nil, !deepseekRefreshing, force || deepseekBalanceError?.needsConnection != true else { return }
-        let mode = deepseekBalanceBinding?.mode
+        // Until Harness's billing is known, an automatic source reads through web sign-in (#308).
+        let mode = deepseekBalanceBinding?.readMode ?? .account
+        guard mode == .apiKey || (!DeepSeekWebLogin.isVisible && !DeepSeekWebSessionStore.signingOut) else { return }
         let key = mode == .apiKey ? deepseekBalanceReads.apiKey() : nil
         let inputError = DeepSeekBalanceCoordinator.credentialError(mode: mode, key: key, webAvailable: true)
-        guard mode != nil, inputError == nil else { deepseekBalanceError = inputError; return }
+        guard inputError == nil else { deepseekBalanceError = inputError; return }
         let active = active ?? (visiblyExpanded || running.contains { $0.provider == .deepseek })
         let requested = !scheduled && !turnEnded
         guard DeepSeekBalanceCoordinator.isDue(lastAttempt: deepseekBalanceState?.lastAttempt,
@@ -328,7 +305,7 @@ extension IslandModel {
                 saveKey: { let saved = DeepSeekAPIKeyStore.save($0); if saved { credentials.update($0) }; return saved },
                 removeKey: { DeepSeekAPIKeyStore.remove(); credentials.update(nil); return !DeepSeekAPIKeyStore.exists },
                 readAPI: { @MainActor key in try await reads.api(key) },
-                fingerprint: { fingerprints.fingerprint(source: $0, identity: $1) }, readWeb: { @MainActor _ in try await reads.web() },
+                fingerprint: { fingerprints.fingerprint(source: $0, identity: $1) }, readWeb: { @MainActor _ in try await reads.readWeb() },
                 loadHistory: { initialHistory }, saveHistory: { @MainActor [weak self] history, _ in
                     guard let self, self.deepseekBalanceCoordinatorID == owner, self.deepseekGeneration == generation, !self.stopped else { return }
                     self.saveDeepSeekHistory(history)
@@ -354,10 +331,10 @@ extension IslandModel {
         lastDeepSeekBalanceAttempt = state.lastAttempt ?? .distantPast
         if successful {
             now = Date()
-            present(deepseekBalanceAttention.balanceNotices(deepseekWallet, low: compactLayout.warnings.contains(.lowBalance)))
+            present(deepseekBalanceAttention.balanceNotices(deepseekWallet, low: activeCompactLayout.shownWarnings.contains(.lowBalance)))
             presentDeepSeekSpendNotices()
         }
-        onLayoutChange?(); onStatusChange?()
+        onLayoutChange?()
     }
 
     /// Settings and the dial's "Sign in" both lead here.
@@ -365,6 +342,8 @@ extension IslandModel {
         switch deepseekBalanceMode {
         case .apiKey: openSettings(for: .deepseek)
         default:
+            guard !DeepSeekWebSessionStore.signingOut else { return }
+            if !DeepSeekWebLogin.isVisible { cancelDeepSeekBalanceRead() }
             DeepSeekWebLogin.open { [weak self] newSession in
                 self?.completeDeepSeekSignIn(newSession: newSession)
             }
@@ -375,6 +354,7 @@ extension IslandModel {
         // its completion. Only a new token discards the account's history.
         if DeepSeekBalanceBinding.sessionHistory(deepseekHistory, newSession: newSession) != deepseekHistory { forgetDeepSeekHistory() }
         clearDeepSeekBalance()
+        deepseekBalanceReads.clearWebCredential()
         refreshDeepSeekBalance(force: true, signedIn: newSession)
     }
     func saveDeepSeekAPIKey(_ raw: String) -> Bool {
@@ -412,7 +392,7 @@ extension IslandModel {
             if self.deepseekBalanceRequestID == request { self.deepseekBalanceStarting = false }
             self.receiveDeepSeekBalance(await coordinator.currentState(), owner: owner)
         }
-        onLayoutChange?(); onStatusChange?()
+        onLayoutChange?()
     }
 
     /// Another sign-in or key may be another account, so earlier readings no longer compare.
@@ -424,6 +404,7 @@ extension IslandModel {
 
     func resetDeepSeekSource() {
         deepseekActivityTask?.cancel(); cancelOwnedWork(.init(.activity, provider: .deepseek))
+        if !isModuleEnabled(.deepseek) { DeepSeekWebLogin.close() }
         clearDeepSeekBalance(); deepseekBalanceBinding = nil
         deepseekActivityAttention = AttentionPolicy(); deepseekBalanceAttention = DeepSeekBalanceAttention()
         completionInbox.remove(provider: .deepseek)

@@ -13,6 +13,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using Rectangle = System.Windows.Shapes.Rectangle;
 using Microsoft.Win32;
 
 namespace CodexPacer.Windows;
@@ -31,6 +32,7 @@ internal sealed partial class SettingsWindow : Window
     private readonly DeepSeekConnectionCoordinator? webConnection;
     private readonly ClaudeConnectionCoordinator? claudeConnection;
     private readonly NotificationSession? notifications;
+    private readonly TaskAlertSounds taskAlertSounds;
     private readonly Action openNotificationSettings;
     private readonly IslandWindow? surfaceWindow;
     private readonly ISystemAppearanceSource appearance;
@@ -52,6 +54,10 @@ internal sealed partial class SettingsWindow : Window
     private readonly Grid headerColumn = new() { MaxWidth = ColumnWidth };
     private readonly StackPanel defaultHeader = new();
     private readonly ScrollViewer paneScroller;
+    private bool paneRendered, paneFlashPending;
+    private string layoutTab = "collapsedBar";
+    private bool CollapsedEditorOpen => activePane == "layout" && layoutTab == "collapsedBar";
+    private bool ExpandedEditorOpen => activePane == "layout" && layoutTab == "expandedPanel";
     private string activePane = "general";
     /// The Help & Updates tab last chosen, kept while Pacer runs, as the Mac remembers it.
     private static string rememberedAboutTab = "whatsNew";
@@ -72,7 +78,7 @@ internal sealed partial class SettingsWindow : Window
 
     internal SettingsWindow(UiText ui, PreferencesSession session, IStartupRegistration startup, bool demo, bool? darkOverride = null, EngineClient? engine = null, Task? sourceReady = null, NotificationSession? notifications = null,
         DeepSeekConnectionCoordinator? webConnection = null, ClaudeConnectionCoordinator? claudeConnection = null, Action? openNotificationSettings = null, IslandWindow? surfaceWindow = null, PreferencesStore? preferencesStore = null, IDisplayTopologySource? displayTopology = null, Func<Uri, bool>? guideLinkLauncher = null, Action<string>? guideCopyLink = null, ISystemAppearanceSource? appearanceSource = null, Func<Uri, bool>? systemSettingsLauncher = null, WindowsUpdateService? updater = null,
-        HarnessAccounts? harnessAccounts = null)
+        HarnessAccounts? harnessAccounts = null, TaskAlertSounds? taskAlertSounds = null, ITrayIconPromotionSource? taskbarPromotionSource = null)
     {
         if (darkOverride != null && !demo) throw new ArgumentException("Theme fixtures require demo mode.");
         WindowRendering.Prepare(this);
@@ -83,8 +89,11 @@ internal sealed partial class SettingsWindow : Window
         this.webConnection = webConnection;
         this.claudeConnection = claudeConnection;
         this.notifications = notifications;
+        this.taskAlertSounds = taskAlertSounds ?? TaskAlertSounds.SystemSounds;
+        this.taskbarPromotionSource = taskbarPromotionSource;
         this.surfaceWindow = surfaceWindow;
         appearance = appearanceSource ?? surfaceWindow?.AppearanceSource ?? new SystemAppearanceSource(action => Dispatcher.BeginInvoke(action));
+        Resources[typeof(ISystemAppearanceSource)] = appearance;
         ownsAppearance = appearanceSource == null && surfaceWindow == null; semanticPaint = new(this);
         DesktopAppearance.Apply(this, appearance.Current);
         appearanceDisplays = displayTopology ?? surfaceWindow?.DisplayTopology ?? new WindowsDisplayTopology(action => Dispatcher.BeginInvoke(action));
@@ -97,7 +106,7 @@ internal sealed partial class SettingsWindow : Window
         Title = ui.Text("menu.settings_title"); WindowStartupLocation = WindowStartupLocation.CenterScreen;
         // The first layout sizes the client exactly; then the window resizes freely down to the Mac's minimum.
         ResizeMode = ResizeMode.CanResize; SizeToContent = SizeToContent.WidthAndHeight;
-        ContentRendered += (_, _) => ReleaseInitialSize();
+        ContentRendered += OnFirstRender;
         FontFamily = PacerFonts.Interface;
         Language = PacerFonts.RenderingLanguage(ui);
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
@@ -124,11 +133,16 @@ internal sealed partial class SettingsWindow : Window
         var paneHeader = new Border { Child = headerColumn, Padding = new Thickness(32, 22, 32, 12), BorderThickness = new Thickness(0, 0, 0, 1), BorderBrush = Brushes.Transparent };
         DockPanel.SetDock(paneHeader, Dock.Top); pane.Children.Add(paneHeader);
         InitializeStorageRecovery(pane, preferencesStore);
-        paneScroller = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = form };
+        // The form already leaves 32 DIPs for the bar on its right.
+        paneScroller = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = form, Padding = new Thickness(0) };
         // A hairline appears under the title once content scrolls beneath it, as under the Mac toolbar.
-        paneScroller.ScrollChanged += (_, _) =>
-        { if (paneScroller.VerticalOffset > 0) paneHeader.SetResourceReference(Border.BorderBrushProperty, "SettingsSeparator"); else paneHeader.BorderBrush = Brushes.Transparent; };
+        paneScroller.ScrollChanged += (_, e) =>
+        {
+            if (paneScroller.VerticalOffset > 0) paneHeader.SetResourceReference(Border.BorderBrushProperty, "SettingsSeparator"); else paneHeader.BorderBrush = Brushes.Transparent;
+            if (paneFlashPending && e.OriginalSource == paneScroller) FlashPane();
+        };
         Identify(paneScroller, "settings.content", ui.Text("common.settings"));
+        AddBottomFade(paneScroller, "SettingsBackground");
         pane.Children.Add(paneScroller); RebuildPane(session.Current.LastSettingsPane);
         RefreshValues(); RefreshTheme();
         ShellProjection.Changed += OnShellProjectionChanged;
@@ -141,6 +155,11 @@ internal sealed partial class SettingsWindow : Window
             if (notifications != null) await notifications.RefreshAsync();
         };
         Deactivated += (_, _) => RefreshTheme();
+        StateChanged += (_, _) =>
+        {
+            guideContent?.SetHelpMotion(appearance.Current.Animations && WindowState != WindowState.Minimized, !settingsLight);
+            UpdateCollapseExpandMotion();
+        };
         appearance.Changed += OnAppearanceChanged;
         session.Changed += OnPreferencesChanged;
         if (notifications != null) notifications.Changed += OnNotificationsChanged;
@@ -152,7 +171,7 @@ internal sealed partial class SettingsWindow : Window
         Closing += (_, e) => { if (busy && !AllowClose) e.Cancel = true; };
         Closed += (_, _) =>
         {
-            sourceClosed = true; inlineDownload?.Cancel(); IsEnabled = false; sourceInspectionRevision++; ClearProviderHome();
+            sourceClosed = true; inlineDownload?.Cancel(); IsEnabled = false; sourceInspectionRevision++; ClearProviderHome(); ClearCollapseExpand();
             appearance.Changed -= OnAppearanceChanged; semanticPaint.Dispose(); if (ownsAppearance) appearance.Dispose(); session.Changed -= OnPreferencesChanged;
             if (notifications != null) notifications.Changed -= OnNotificationsChanged;
             if (surfaceWindow != null) surfaceWindow.SurfaceChanged -= RefreshSurfaceStatus;
@@ -173,9 +192,12 @@ internal sealed partial class SettingsWindow : Window
     }
 
     private static string Version => typeof(SettingsWindow).Assembly.GetName().Version?.ToString(3) ?? "";
-    private TextBlock Label(string text, double size = 13, FontWeight? weight = null)
+    private static TextBlock Label(string text, double size = 13, FontWeight? weight = null)
         => new() { Text = text, FontSize = size, FontWeight = weight ?? FontWeights.Normal, VerticalAlignment = VerticalAlignment.Center };
     /// Modules that read account credits; before the first snapshot, the two WorkBuddy builds.
+    private string[] QuotaWindowModules() => new[] { "codex", "claude" }.Concat((engine?.LatestSnapshot?.Modules ?? [])
+        .Where(module => module.Local == true && module.Balance == "quotaWindows").Select(module => module.Provider)).ToArray();
+
     private string[] CreditModules()
     {
         var known = (engine?.LatestSnapshot?.Modules ?? []).Where(module => module.ReportsAccountCredits == true).Select(module => module.Provider).ToArray();
@@ -192,6 +214,53 @@ internal sealed partial class SettingsWindow : Window
     { AutomationProperties.SetAutomationId(control, id); AutomationProperties.SetName(control, name); }
     private Image AppIcon(double size)
         => new() { Width = size, Height = size, Source = BitmapFrame.Create(new Uri(Path.Combine(AppContext.BaseDirectory, "Assets/Pacer.ico"))), Stretch = Stretch.Uniform };
+    private void OnFirstRender(object? sender, EventArgs args)
+    {
+        ContentRendered -= OnFirstRender;
+        ReleaseInitialSize();
+        paneRendered = paneFlashPending = true;
+        FlashPane();
+        if (sidebarScroller.ScrollableHeight > 0) SettingsScrollBar.For(sidebarScroller)?.Flash();
+    }
+    private void FlashPane()
+    {
+        if (!paneFlashPending || sourceClosed || !paneScroller.IsVisible) return;
+        if (paneScroller.ScrollableHeight > 0)
+        {
+            SettingsScrollBar.For(paneScroller)?.Flash();
+            paneFlashPending = false;
+            return;
+        }
+        // Some pages first measure a loading label. Keep their opening cue until the content arrives.
+        paneFlashPending = (CollapsedEditorOpen && compactEditor == null && !LayoutBar.HasFailure)
+            || (ExpandedEditorOpen && panelEditor == null && !ShellProjection.HasFailure("projectExpandedPanel"))
+            || (activePane is "about" or "support" && guideContent == null)
+            || (EnginePane(activePane) && engine?.LatestSnapshot == null);
+    }
+    private void AddBottomFade(ScrollViewer scroller, string background)
+    {
+        var fade = new Rectangle
+        {
+            Height = 36, VerticalAlignment = VerticalAlignment.Bottom,
+            IsHitTestVisible = false, Focusable = false, Opacity = 0,
+            OpacityMask = new LinearGradientBrush(Colors.Transparent, Colors.Black, new Point(0, 0), new Point(0, 1))
+        };
+        fade.SetResourceReference(Rectangle.FillProperty, background);
+        SettingsScrollBar.SetBottomFade(scroller, fade);
+
+        AnimationLease? animation = null;
+        void Update() => SettingsScrollBar.SetOpacity(fade, scroller.ScrollableHeight - scroller.VerticalOffset > 1,
+            appearance.Current.Animations, ref animation);
+        void Scrolled(object sender, ScrollChangedEventArgs args) { if (args.OriginalSource == scroller) Update(); }
+        scroller.ScrollChanged += Scrolled;
+        appearance.Changed += Update;
+        Closed += (_, _) =>
+        {
+            scroller.ScrollChanged -= Scrolled;
+            appearance.Changed -= Update;
+            animation?.Dispose();
+        };
+    }
     private void ReleaseInitialSize()
     {
         if (SizeToContent == SizeToContent.Manual) return;
@@ -230,12 +299,12 @@ internal sealed partial class SettingsWindow : Window
         row.Children.Add(label); Grid.SetColumn(trailing, 1); row.Children.Add(trailing); return row;
     }
     /// A switch row; its explanation waits behind ⓘ, as on the Mac.
-    private Grid Toggle(string key, string? infoKey, string id, out CheckBox check, string? title = null)
+    private Grid Toggle(string key, string? infoKey, string id, out CheckBox check, string? title = null, TextBlock? detail = null)
     {
         check = new CheckBox { Style = (Style)FindResource("SettingsSwitch"), HorizontalAlignment = HorizontalAlignment.Right };
         string name = title ?? ui.Text(key);
         Identify(check, id, name);
-        return InfoRow(name, check, infoKey == null ? null : ui.Text(infoKey), id: id);
+        return InfoRow(name, check, infoKey == null ? null : ui.Text(infoKey), detail, id);
     }
     /// The installed version, where updates stand and its one action, then
     /// automatic checks, as on the Mac. Downloading and installing still run
@@ -351,7 +420,7 @@ internal sealed partial class SettingsWindow : Window
         _ = new Typeface(FontFamily, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal).TryGetGlyphTypeface(out var resolvedFont);
         File.WriteAllText(Path.ChangeExtension(path, ".json"), JsonSerializer.Serialize(new
         {
-            schemaVersion = 1, syntheticOnly = true, acceptance = "pending", pane = activePane, language = ui.Language,
+            schemaVersion = 1, syntheticOnly = true, acceptance = "pending", pane = activePane, layoutTab = activePane == "layout" ? layoutTab : null, language = ui.Language,
             dark = darkOverride ?? IsSystemDark(), active = IsActive, renderMode = WindowRendering.Mode(this), clientWidth = client.ActualWidth, clientHeight = client.ActualHeight,
             expandedQuotaStyle = session.Current.ExpandedQuotaStyle,
             hideProjects = hideProjects?.IsChecked ?? session.Current.HideProjects, showAppButtons = appButtons?.IsChecked ?? session.Current.ShowAppButtons, languageChoice = language?.SelectedValue as string,
@@ -361,7 +430,7 @@ internal sealed partial class SettingsWindow : Window
             renderDpi = 96, windowDpi = dpi.PixelsPerInchX, nativeDpiFile = Path.GetFileName(nativePath), version = Version,
             font = FontFamily.Source, fontFace = resolvedFont?.FontUri.AbsoluteUri, fontWeight = resolvedFont?.Weight.ToOpenTypeWeight(),
             sourceInspectionPending = activePane == "codex" ? !sourceInspection.IsCompleted : activePane is "claude" or "deepseek" && !homeInspection.IsCompleted,
-            sourceState = activePane == "codex" ? cliState?.Text : activePane == "claude" ? claudeLocalState?.Text : activePane == "deepseek" ? deepseekLocalState?.Text : null,
+            sourceState = activePane is "codex" or "claude" or "deepseek" && statusRows.TryGetValue(activePane + ".monitoring", out var monitoring) ? monitoring.State.Text : null,
             moduleDetected = activePane == "codex" ? engine?.LatestSnapshot?.Modules?.FirstOrDefault(value => value.Provider == "codex")?.Installed : null,
             historySamples = activePane == "codex" ? engine?.LatestSnapshot?.QuotaDashboard?.Providers.FirstOrDefault(value => value.Provider == "codex")?.History?.Chart?.Points.Count : null,
             historyChartWidth = activePane == "codex" ? codexHistory?.Chart?.ActualWidth : null,
@@ -388,7 +457,14 @@ internal sealed partial class SettingsWindow : Window
     }
     private void SetEditors(bool enabled)
     {
-        foreach (var editor in editors) editor.IsEnabled = enabled;
+        foreach (var editor in editors)
+        {
+            // Disabling the focused mode would move keyboard focus during the save.
+            // The selected radio cannot reselect itself, and the other choices stay disabled.
+            if (busy && editor.IsKeyboardFocused && editor is RadioButton { IsChecked: true }
+                && (editor == notchChoice || editor == freeChoice || editor == taskbarChoice)) continue;
+            editor.IsEnabled = enabled;
+        }
         RefreshUpdates();
         RefreshBanner();
         codexHistory?.SetInteractionEnabled(enabled);
@@ -396,11 +472,16 @@ internal sealed partial class SettingsWindow : Window
         RefreshConnections();
     }
     private string appliedLook = "";
+    private bool paneTaskbar;
     private void OnPreferencesChanged(DesktopPreferences value)
     {
         string look = value.AppTheme + "/" + value.AccentColor;
         if (look != appliedLook) { appliedLook = look; PacerPalette.ApplyAccent(value.AccentColor); RefreshTheme(); overviewKey = historyKey = null; }
-        if (!ReadOnlyGuidePane(activePane) && ResolvePane(value.LastSettingsPane) != activePane) RebuildPane(value.LastSettingsPane); RefreshValues();
+        if (!ReadOnlyGuidePane(activePane) && (ResolvePane(value.LastSettingsPane) != activePane
+            || activePane == "layout" && layoutTab != value.SelectedLayoutTab
+            || CollapsedEditorOpen && paneTaskbar != value.TaskbarMode))
+            RebuildPane(value.LastSettingsPane);
+        RefreshValues();
     }
     private string ResolvePane(string value)
     {
@@ -410,12 +491,13 @@ internal sealed partial class SettingsWindow : Window
             return HarnessPane(provider) ? provider : engine == null ? "general" : "overview";
         }
         value = CanonicalPane(value);
-        return value is "general" or "appearance" or "collapsed" or "expandedPanel" or "about" or "support"
+        return value is "general" or "appearance" or "position" or "layout" or "about" or "support"
             || (EnginePane(value) || HarnessPane(value)) && engine != null ? value : "general";
     }
     /// Opens a page; What's New and Help open as tabs of Help & Updates.
-    internal async System.Threading.Tasks.Task NavigateAsync(string pane)
+    internal async System.Threading.Tasks.Task NavigateAsync(string pane, string? editor = null)
     {
+        editor ??= DesktopPreferences.EditorTab(pane);
         string tab = pane is "help" or "whatsNew" ? pane : aboutTab;
         pane = CanonicalPane(pane);
         if (sourceClosed || ResolvePane(pane) != pane || PendingPane(pane)) return;
@@ -424,29 +506,39 @@ internal sealed partial class SettingsWindow : Window
         if (ReadOnlyGuidePane(pane)) RebuildPane(pane);
         else
         {
-            bool wasReadOnly = ReadOnlyGuidePane(activePane); if (wasReadOnly || switchesTab) RebuildPane(pane);
+            bool wasReadOnly = ReadOnlyGuidePane(activePane); if (wasReadOnly || switchesTab) RebuildPane(pane, scrollToTop: switchesTab);
             string stored = HarnessPane(pane) ? DesktopPreferences.HarnessPanePrefix + pane : pane;
-            if (await Change(p => p with { LastSettingsPane = stored }) != PreferencesApplyResult.Applied && wasReadOnly) RebuildPane(session.Current.LastSettingsPane);
+            if (await Change(p => p with { LastSettingsPane = stored, SettingsLayoutTab = editor ?? p.SelectedLayoutTab }) != PreferencesApplyResult.Applied && wasReadOnly) RebuildPane(session.Current.LastSettingsPane);
         }
     }
-    private void RebuildPane(string value)
+    private void RebuildPane(string value, bool scrollToTop = false)
     {
         bool wasSynchronizing = synchronizing;
         synchronizing = true;
         try
         {
             if (value is "help" or "whatsNew") aboutTab = value;
-            activePane = ResolvePane(value);
+            string nextPane = ResolvePane(value);
+            string nextTab = DesktopPreferences.EditorTab(value) ?? session.Current.SelectedLayoutTab;
+            bool pageChanged = activePane != nextPane || nextPane == "layout" && layoutTab != nextTab;
+            if (nextPane == "about" && activePane != "about" && (updater?.CurrentOffer != null || updater?.CheckFailed == true))
+                aboutTab = "whatsNew";
+            activePane = nextPane;
+            layoutTab = nextTab;
+            paneTaskbar = session.Current.TaskbarMode;
+            if (layoutTabs != null) layoutTabs.Visibility = activePane == "layout" ? Visibility.Visible : Visibility.Collapsed;
             foreach (UIElement child in form.Children)
                 if (child != issue && child != recoveryRestart) PageAccessibility.Retire(child);
             form.Children.Clear(); editors.Clear(); form.Children.Add(issue); form.Children.Add(recoveryRestart);
             login = hideProjects = appButtons = monitorSSH = null; startupStatus = null; startupRow = null;
             SetPaneHeader(defaultHeader); paneSubtitle.Text = ""; paneSubtitle.Visibility = Visibility.Collapsed;
             quotaRows.Clear(); ClearOverview(); form.MaxWidth = headerColumn.MaxWidth = ColumnWidth; language = null; restart = null; restartHint = null;
+            updateRecovery = null;
             automaticUpdates = null; updateCheck = updateNotesButton = updateInstall = updateCancel = updateDownloadPage = null; updateStatus = null; updateProgress = null;
-            ClearAppearance();
+            ClearAppearance(); ClearPosition();
             ClearCodex();
             ClearClaude();
+            ClearCollaboration();
             ClearProviderHome();
             ClearDeepSeek();
             ClearHarnessPage();
@@ -469,10 +561,11 @@ internal sealed partial class SettingsWindow : Window
                 case "claude": BuildClaude(); break;
                 case "deepseek": BuildDeepSeek(); break;
                 case "notifications": BuildReminders(); break;
-                case "collapsed": BuildCollapsed(); break;
-                case "expandedPanel": BuildExpandedPanel(); break;
+                case "position": BuildPosition(); break;
+                case "layout": BuildLayout(); break;
                 case "remote": BuildConnections(); break;
                 case "modules": BuildModules(); break;
+                case "collaboration": BuildCollaboration(); break;
                 default:
                     if (HarnessPane(activePane))
                     {
@@ -483,7 +576,13 @@ internal sealed partial class SettingsWindow : Window
                     break;
             }
             foreach (var item in navigation) item.Value.IsChecked = item.Key == activePane;
-            paneScroller.ScrollToTop(); SetEditors(!busy && !session.RequiresRestart);
+            if (pageChanged || scrollToTop) paneScroller.ScrollToTop();
+            if (pageChanged && paneRendered)
+            {
+                paneFlashPending = true;
+                _ = Dispatcher.InvokeAsync(FlashPane, System.Windows.Threading.DispatcherPriority.Loaded);
+            }
+            SetEditors(!busy && !session.RequiresRestart);
         }
         finally { synchronizing = wasSynchronizing; }
     }
@@ -522,9 +621,10 @@ internal sealed partial class SettingsWindow : Window
                 if (restartHint != null) restartHint.Text = ui.Text(session.RequiresRestart ? "windows.settings.recovery_required" : "language.restart_hint");
                 if (session.RequiresRestart && restart.Child is Grid row) row.Children[1].IsEnabled = true;
             }
-            RefreshAppearance();
+            RefreshAppearance(); RefreshPosition(); RefreshLayoutTabs();
             RefreshCodex();
             RefreshClaude();
+            RefreshCollaboration();
             RefreshDeepSeek();
             RefreshProviderHome();
             RefreshReminders();
@@ -543,7 +643,13 @@ internal sealed partial class SettingsWindow : Window
     private void ShowIssue(string key) => ShowIssueText(ui.Text(key));
     private void ShowIssueText(string text) { issue.Text = text; AutomationProperties.SetName(issue, issue.Text); issue.SetResourceReference(TextBlock.ForegroundProperty, "SettingsWarning"); issue.Visibility = Visibility.Visible; AutomationProperties.SetLiveSetting(issue, AutomationLiveSetting.Assertive); }
     private void ClearIssue() { issue.Text = ""; issue.Visibility = Visibility.Collapsed; }
-    private void OnAppearanceChanged() => Dispatcher.InvokeAsync(() => { if (!sourceClosed) RefreshTheme(); });
+    private void OnAppearanceChanged() => Dispatcher.InvokeAsync(() =>
+    {
+        if (sourceClosed) return;
+        RefreshTheme();
+        // The Collaboration guide's demo loops only while Windows shows animations.
+        collaborationIntro?.Demo.SetMotion(appearance.Current.Animations);
+    });
     private void RefreshTheme()
     {
         // The window theme overrides Windows' light or dark choice; the island stays dark.
@@ -551,6 +657,8 @@ internal sealed partial class SettingsWindow : Window
         DesktopAppearance.Apply(this, state);
         semanticPaint.Apply(state); bool dark = darkOverride ?? state.Dark;
         SettingsPalette.Apply(Resources, dark, IsActive, state, main: true, AccentPalette.Controls(session.Current.AccentColor, !demo));
+        guideContent?.SetHelpMotion(system.Animations && WindowState != WindowState.Minimized, dark);
+        UpdateCollapseExpandMotion();
         RefreshSurfaceStatus();
         // Drawn parts take the page's tone when they are built; a new tone rebuilds them.
         if (settingsLight != !dark) { settingsLight = !dark; RefreshHarnessPage(); }

@@ -10,7 +10,12 @@ public enum WhatsNew {
         /// A switch for the setting the item introduces, or a link to the page that holds it.
         public enum Control: Equatable, Sendable {
             case openAtLogin, showEmbeddedSessions, showAppButtons
-            case openExpandedPanel, openCollapsedBar, openAppearance, openModules
+            case openExpandedPanel, openCollapsedBar, openAppearance, openModules, openCollaboration, openCollapseExpand
+            case useMenuBar, openNotifications
+            /// The update note shows the item's detail and two steps that follow the
+            /// hooks' live status: update Codex, then allow Pacer's hooks in Codex.
+            /// Help & Updates lists it as an ordinary item.
+            case codexHooksSetup
         }
         public let symbol: String
         public let titleKey: String
@@ -24,11 +29,51 @@ public enum WhatsNew {
         /// A targeted introduction uses the last confirmed note as its
         /// migration baseline. Older copies did not record launch versions.
         public var requiredSeenVersion: String? = nil
+        /// The note opens only while this module is on; otherwise the version
+        /// updates quietly. Help & Updates still lists it.
+        public var requiredModule: AgentProvider? = nil
     }
 
     /// Newest first. Add a version's highlights while preparing its release;
     /// both Localizable.strings catalogs need every key.
     public static let releases = [
+        Release(version: "4.11.0", items: [
+            Item(symbol: "menubar.rectangle", titleKey: "whats_new.menu_bar", detailKey: "whats_new.menu_bar_detail",
+                 control: .useMenuBar),
+            Item(symbol: "chart.pie", titleKey: "whats_new.quota_components", detailKey: "whats_new.quota_components_detail",
+                 control: .openCollapsedBar),
+            Item(symbol: "bell.badge", titleKey: "whats_new.alert_sound", detailKey: "whats_new.alert_sound_detail",
+                 control: .openNotifications)
+        ]),
+        Release(version: "4.10.0", items: [
+            Item(symbol: "rectangle.topthird.inset.filled", titleKey: "whats_new.hide_island", detailKey: "whats_new.hide_island_detail",
+                 control: .openCollapseExpand),
+            Item(symbol: "bell.badge", titleKey: "whats_new.task_alerts", detailKey: "whats_new.task_alerts_detail", control: .openNotifications)
+        ]),
+        Release(version: "4.9.0", items: [
+            Item(symbol: "circle.bottomhalf.filled", titleKey: "whats_new.context_usage", detailKey: "whats_new.context_usage_detail",
+                 control: .openExpandedPanel)
+        ]),
+        Release(version: "4.8.0", items: [
+            Item(symbol: "sparkle", titleKey: "whats_new.antigravity", detailKey: "whats_new.antigravity_detail", control: .openModules),
+            Item(symbol: "person.2", titleKey: "whats_new.subagent_lines", detailKey: "whats_new.subagent_lines_detail"),
+            Item(symbol: "cursorarrow.rays", titleKey: "whats_new.click_to_open", detailKey: "whats_new.click_to_open_detail",
+                 control: .openExpandedPanel)
+        ]),
+        // Codex for Claude needs the Claude module; Settings › opens Collaboration, where its guide waits.
+        Release(version: "4.7.0", items: [
+            Item(symbol: "arrow.triangle.branch", titleKey: "whats_new.codex_for_claude", detailKey: "whats_new.codex_for_claude_detail",
+                 control: .openCollaboration)
+        ], requiredModule: .claude),
+        Release(version: "4.6.1", items: [
+            Item(symbol: "terminal", titleKey: "whats_new.codex_hooks", detailKey: "whats_new.codex_hooks_detail", control: .codexHooksSetup)
+        ], requiredModule: .codex),
+        Release(version: "4.6.0", items: [
+            Item(symbol: "arrow.counterclockwise", titleKey: "whats_new.banked_resets", detailKey: "whats_new.banked_resets_detail"),
+            Item(symbol: "arrow.up.to.line", titleKey: "whats_new.return_top_center", detailKey: "whats_new.return_top_center_detail",
+                 control: .openExpandedPanel),
+            Item(symbol: "hand.raised", titleKey: "whats_new.claude_app_access", detailKey: "whats_new.claude_app_access_detail")
+        ]),
         Release(version: "4.5.0", items: [
             Item(symbol: "briefcase", titleKey: "whats_new.workbuddy", detailKey: "whats_new.workbuddy_detail"),
             Item(symbol: "square.grid.2x2", titleKey: "whats_new.module_library", detailKey: "whats_new.module_library_detail", control: .openModules),
@@ -96,16 +141,19 @@ public enum WhatsNew {
 
     /// Releases after the last version seen, up to the running one, newest
     /// first. Copies from before this note existed only see the running version.
-    public static func pending(current: String, defaults: UserDefaults = .standard,
+    /// `enabledModules`, when given, leaves out a release whose module is off.
+    public static func pending(current: String, defaults: UserDefaults = .standard, enabledModules: Set<AgentProvider>? = nil,
                                releases: [Release] = releases) -> [Release] {
         let seen = defaults.string(forKey: defaultsKey)
-        return pending(current: current, seen: seen, releases: releases)
+        return pending(current: current, seen: seen, enabledModules: enabledModules, releases: releases)
     }
 
     /// Hosts with their own preference store supply the last confirmed note.
-    public static func pending(current: String, seen: String?, releases: [Release] = releases) -> [Release] {
+    public static func pending(current: String, seen: String?, enabledModules: Set<AgentProvider>? = nil,
+                               releases: [Release] = releases) -> [Release] {
         return releases.filter { release in
             guard !newer(release.version, than: current) else { return false }
+            if let module = release.requiredModule, let enabledModules, !enabledModules.contains(module) { return false }
             if let required = release.requiredSeenVersion {
                 guard let seen, seen.compare(required, options: .numeric) == .orderedSame else { return false }
             }

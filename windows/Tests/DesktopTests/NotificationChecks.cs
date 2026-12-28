@@ -5,6 +5,7 @@ internal static class NotificationChecks
 {
     internal static async Task Run()
     {
+        CheckEndedRowIdentity();
         var notice = new EngineNotice("same-transition-id", "completion", "Finished", "Secret project", Body: "Finished · Secret project", PrivateBody: "Finished · Local task",
             Actions: [new("snoozeSpike", "Not for an Hour"), new("openHarness", "Open Harness"), new("unsafe", "Unsafe")]);
         var queue = new Queue<Action>(); void Pump() { while (queue.TryDequeue(out var action)) action(); }
@@ -92,6 +93,41 @@ internal static class NotificationChecks
             Check(deniedSystem.Delivered.Count == 1 && denied.Availability == NotificationAvailability.Available, "An OS permission change is recognized on the next new notice without reopening settings");
         }
 
+        var antigravity = new Fake();
+        using (var delivery = new NotificationSession(new PreferencesSession(new() { SystemNotifications = true },
+            _ => Task.CompletedTask, _ => true), antigravity, queue.Enqueue, _ => { }, false))
+        {
+            await delivery.RefreshAsync();
+            var action = new EngineNoticeAction("openAntigravity", "Open Antigravity", new string('c', 32));
+            var approval = new EngineNotice("approval", "waitingForInput", "Approval", "Antigravity", DefaultAction: action, Actions: [action]);
+            var question = approval with { Id = "question", Title = "Question" };
+            var frame = Frame(1, approval) with { Notices = [approval, question] };
+            delivery.Receive(frame); Pump(); delivery.Receive(frame); Pump();
+            Check(antigravity.Delivered.Count == 2 && antigravity.Delivered.All(n => n.DefaultAction == action),
+                "Approval and question each deliver once with the application action");
+            int launches = 0;
+            var activation = new NotificationActions(Task.CompletedTask, () => false, () => { }, () => Task.CompletedTask, _ => false,
+                resolve: (kind, _) => Task.FromResult(new EngineNotificationActivation(kind, null)),
+                openAntigravity: () => Task.FromResult(++launches == 1));
+            string launch = XElement.Parse(NotificationPayload.Xml(antigravity.Delivered[0])).Attribute("launch")!.Value;
+            Check(await activation.HandleReferenceAsync(launch) && launches == 1 && !await activation.HandleAsync("openAntigravity"),
+                "An opaque notification reference must open only the app");
+
+            // An ending names its task, so its notice opens that task the way a row click does, which clears the card.
+            var task = new EngineNoticeAction("openTask", "Open Antigravity", new string('d', 32));
+            var ended = new EngineNotice("ended", "completed", "Done", "Antigravity", DefaultAction: task, Actions: [task]);
+            delivery.Receive(Frame(2, ended)); Pump();
+            Check(antigravity.Delivered.Count == 3 && antigravity.Delivered[2].DefaultAction == task, "A completion delivers its task action");
+            var link = new EngineActivityLink("antigravity:ended", "antigravity", Guid.NewGuid().ToString());
+            EngineActivityLink? opened = null;
+            var taskActivation = new NotificationActions(Task.CompletedTask, () => false, () => { }, () => Task.CompletedTask, _ => false,
+                resolve: (kind, _) => Task.FromResult(new EngineNotificationActivation(kind, kind == "openTask" ? link : null)),
+                openTask: value => { opened = value; return Task.FromResult(true); },
+                openAntigravity: () => Task.FromResult(++launches > 0));
+            string ending = XElement.Parse(NotificationPayload.Xml(antigravity.Delivered[2])).Attribute("launch")!.Value;
+            Check(await taskActivation.HandleReferenceAsync(ending) && opened == link && launches == 1,
+                "A completion opens its task through the task route, not the app-only action");
+        }
         var payload = new NotificationContent("secret/task/path", "A < B", "Reply & approve <tag>", [new("topUp", "Top <Up>", new string('a', 32)), new("malicious&action=topUp", "Bad", new string('b', 32))]);
         XElement xml = XElement.Parse(NotificationPayload.Xml(payload));
         Check(xml.Descendants("text").Select(value => value.Value).SequenceEqual(new[] { "A < B", "Reply & approve <tag>" })
@@ -101,8 +137,37 @@ internal static class NotificationChecks
             && NotificationPayload.ParseAction("pacer=1&action=TOPUP") == null, "Launch arguments are exact, not open-ended commands");
         Check(NotificationPayload.Tag(payload.Id).Length == 16 && !NotificationPayload.Xml(payload).Contains(payload.Id), "Raw task identities never enter OS launch arguments");
         Check(new DesktopPreferences().IsValid && !(new DesktopPreferences { WarningKinds = ["budget", "budget"] }).IsValid
-            && !(new DesktopPreferences { WarningKinds = ["unknown"] }).IsValid && !(new DesktopPreferences { DeepSeekSpikeLimit = double.NaN }).IsValid,
+            && !(new DesktopPreferences { WarningKinds = ["unknown"] }).IsValid && !(new DesktopPreferences { DeepSeekSpikeLimit = double.NaN }).IsValid
+            && !(new DesktopPreferences { CodexResetExpiryDays = 0 }).IsValid && !(new DesktopPreferences { CodexResetExpiryDays = 31 }).IsValid
+            && new DesktopPreferences { CodexResetExpiryDays = 30 }.IsValid && new DesktopPreferences().WarningKinds.Contains("resetExpiry"),
             "Reminder preferences reject unknown/duplicate kinds and nonfinite thresholds");
+    }
+    private static void CheckEndedRowIdentity()
+    {
+        const string id = "codex:ssh:root";
+        var task = new EngineTask(id, "codex", "root", "turn:1", null, "Task", "SSH", "ssh", "completed", "", "",
+            null, null, null, null, false, false, null, null, true, false, null, null);
+        var row = new EngineTaskRow(id, "codex", "Task", "", null, null, null, "completed", "", null, "", null,
+            null, false, null, null, 0, true, false, false, null, false);
+        var notice = new EngineNotice("opaque", "completed", "Finished", "", TaskRowId: id);
+        var frame = Frame(1, notice) with { Tasks = [task], Presentation = new([row], 1, 1, 1, new(0, null, new Dictionary<string, int>(), null, null, null, false)) };
+        var legacy = notice with { Id = $"{id}:turn:1:completed:1799999999.25", TaskRowId = null };
+        var projected = notice with { TaskRowId = null,
+            Alert = new("completed", id, "centered", "Task", "Codex", "codex", "Done", "Task, Codex, Done", 1, [new("status")], false) };
+        Check(projected.EndedRowId(frame) == id && notice.EndedRowId(frame) == id && legacy.EndedRowId(frame) == id,
+            "The alert projection and earlier notice formats identify the same root turn");
+        Check((notice with { Kind = "waitingForInput" }).EndedRowId(frame) == null
+            && (legacy with { Id = $"{id}:turn:10:completed:1799999999.25" }).EndedRowId(frame) == null
+            && (legacy with { Id = $"{id}:turn:1:completed:NaN" }).EndedRowId(frame) == null
+            && (legacy with { TaskRowId = "missing" }).EndedRowId(frame) == null,
+            "Attention, unrelated turns, malformed timestamps and missing explicit rows never identify an ending");
+        var other = row with { Id = "another-task" };
+        Check(notice.EndedRowId(frame with { Presentation = frame.Presentation! with { Rows = [other, row] } }) == id
+            && notice.EndedRowId(frame with { Presentation = frame.Presentation with { Rows = [other] } }) == null,
+            "An ending follows its row across reordering and requires that row in the presentation");
+        Check(notice.EndedRowId(frame with { Tasks = [task with { ParentThreadId = "parent" }] }) == null
+            && notice.EndedRowId(frame with { Presentation = frame.Presentation with { Rows = [row with { Phase = "running" }] } }) == null,
+            "A child ending or a family still running cannot open the panel");
     }
     private static EngineSnapshot Frame(ulong sequence, EngineNotice notice, bool demo = false) => new(1, "snapshot", sequence, demo, 0, [], [], [], [], [notice], 0, 0, null, false);
     private static void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }

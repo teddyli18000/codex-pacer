@@ -113,7 +113,7 @@ package enum WindowsDurableProgressSetup {
             var removeSource = !enabled
             if enabled || storage.exists(config) {
                 guard let cli else { return false }
-                let client = CodexClient(executable: cli, home: home, timeout: 3)
+                let client = CodexClient(executable: cli, home: home, timeout: CodexClient.setupReplyTimeout)
                 do {
                     _ = try await client.setDurableProgressPlugin(market: market, plugin: plugin, source: root,
                         enabled: enabled, cachedManifestMatches: matches, checkOnly: checkOnly, pathsMatch: samePath)
@@ -144,10 +144,6 @@ package enum WindowsDurableProgressSetup {
         return bytes
     }
 
-    private static func samePath(_ value: String, _ expected: URL) -> Bool {
-        let path = value.hasPrefix(#"\\?\"#) ? String(value.dropFirst(4)) : value
-        guard WindowsCodexExecutableDiscovery.absolute(path) else { return false }
-        return URL(fileURLWithPath: path).standardizedFileURL.path.caseInsensitiveCompare(expected.standardizedFileURL.path) == .orderedSame
-    }
+    private static func samePath(_ value: String, _ expected: URL) -> Bool { WindowsCodexHookLauncher.samePath(value, expected) }
 }
 #endif

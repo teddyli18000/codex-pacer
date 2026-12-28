@@ -89,13 +89,23 @@ final class EngineProtocolTests: XCTestCase {
     func testLegacyShellDoesNotReceiveNewModulesAndNewShellGetsTheirDefaults() async throws {
         for supports in [nil, true] as [Bool?] {
             let capture = FrameCapture()
-            let runtime = EngineRuntime(demo: false, installationDetection: { .init(installed: []) },
+            let profile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: profile) }
+            let runtime = EngineRuntime(demo: false, dismissalStore: nil, installationDetection: { .init(installed: []) },
                 output: { capture.append($0) })
             await runtime.hello()
             let hello = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(capture.all().first)) as? [String: Any])
-            XCTAssertEqual(hello["harnessModules"] as? [String], ["workbuddy", "workbuddy-ai"])
+            XCTAssertEqual(hello["harnessModules"] as? [String], ["workbuddy", "workbuddy-ai", "antigravity"])
             let modes = Dictionary(uniqueKeysWithValues: HarnessRegistry.legacyIDs.map { ($0.rawValue, "disabled") })
-            _ = await runtime.receive(try command("initialize", ["providerModes": modes], harnessModules: supports))
+            var parameters: [String: Any] = ["providerModes": modes, "codexHome": profile.appendingPathComponent("codex").path,
+                "claudeHome": profile.appendingPathComponent("claude").path, "deepseekHome": profile.appendingPathComponent("deepseek").path]
+            if supports == true {
+                parameters["harnessHomes"] = Dictionary(uniqueKeysWithValues: HarnessRegistry.localHarnesses.map {
+                    ($0.descriptor.id.rawValue, $0.defaultHome(userHome: profile).path)
+                })
+            }
+            _ = await runtime.receive(try command("initialize", parameters, harnessModules: supports))
             let snapshot = try XCTUnwrap(capture.snapshots().last)
             let modules = try XCTUnwrap(snapshot.modules)
             XCTAssertEqual(Array(modules.prefix(3).map(\.provider)), HarnessRegistry.legacyIDs.map(\.rawValue))
@@ -255,6 +265,25 @@ final class EngineProtocolTests: XCTestCase {
         let after = try XCTUnwrap(capture.snapshots().last)
         XCTAssertEqual(after.tasks.map(\.title), original.tasks.map(\.title))
         await runtime.stop()
+    }
+
+    func testOptionalContextFieldsOnTaskAndPresentationRow() throws {
+        let now = Date(timeIntervalSince1970: 1000)
+        let session = "00000000-0000-4000-8000-000000000002"
+        var activity = SessionActivity(id: session, sessionID: session)
+        activity.applyRuntime(["method": "turn/started", "threadId": session, "turnId": "t", "at": 990.0])
+        activity.context.measure(TaskContextLevel(used: 64, capacity: 100, at: now))
+        activity.context.preCompact(turn: "t", at: now)
+        func check<T: Codable>(_ value: T) throws {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
+            XCTAssertEqual(object["contextLevel"] as? [String: Double], ["usedTokens": 64, "capacityTokens": 100, "fraction": 0.64, "measuredAt": 1000])
+            XCTAssertEqual(object["compactingSince"] as? Double, 1000)
+            object.removeValue(forKey: "contextLevel")
+            object.removeValue(forKey: "compactingSince")
+            _ = try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        try check(EngineTask(activity, unread: false, hideProjects: false, at: now))
+        try check(EngineTaskRow(ActivityTaskRowPresentation(activity: activity, unread: false, at: now)))
     }
 
     func testWireTaskContainsOnlyTheMetadataProjection() throws {

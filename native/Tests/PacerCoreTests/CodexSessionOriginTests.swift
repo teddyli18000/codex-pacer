@@ -10,6 +10,15 @@ final class CodexSessionOriginTests: XCTestCase {
     private let session = "019a0000-0000-7000-8000-0000000000a1"
     private let child = "019a0000-0000-7000-8000-0000000000a2"
 
+    /// The probes read a reverted thread's `<thread>_<rollout>` name as Swift does (#259).
+    func testProbesNameTheThreadOfARevertedRollout() throws {
+        let stamp = "rollout-2026-11-19T06-00-00-", names = [stamp + session + "_" + child, stamp + session.uppercased(), stamp + "not-an-id_" + session]
+        let input = try JSONSerialization.data(withJSONObject: names).base64EncodedString()
+        let output = try python("import json,base64\n" + CodexSessionOrigin.python + "\nnames=json.loads(base64.b64decode('" + input + "').decode())\nprint(json.dumps([rollout_thread(n) for n in names]))")
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String], [session, session, session])
+        for name in names { XCTAssertEqual(CodexRolloutName.threadID(in: name), session) }
+    }
+
     func testPathSyntaxDeterminesCaseAndSeparatorsOnEveryHost() throws {
         let paths = [#"C:\Fixture\ZOTERO-CHAT\TRANSLATE"#, "C:/Fixture/Zotero-Chat/Translate",
             #"\\server\share\ZOTERO-CHAT-CATALOG.fixture"#, "/fixture/zotero-chat/translate",
@@ -25,7 +34,7 @@ final class CodexSessionOriginTests: XCTestCase {
     }
 
     func testOriginClassificationAndSanitizedSshParity() throws {
-        let fixtures: [[String: Any]] = (CodexSessionOrigin.officialClients + ["@agentclientprotocol/codex-acp", "private-client-name"]).flatMap { origin in
+        let fixtures: [[String: Any]] = (CodexSessionOrigin.officialClients + [ClaudeCodexDelegation.originator, "@agentclientprotocol/codex-acp", "private-client-name"]).flatMap { origin in
             ["/fixture/Zotero-Agent", "/fixture/zotero-chat/translate", "/tmp/zotero-chat-catalog.synthetic"].map {
                 ["type": "session_meta", "timestamp": "2026-10-15T00:00:00Z", "payload": ["id": session, "originator": origin, "cwd": $0, "source": "vscode"]] as [String: Any]
             }
@@ -96,6 +105,7 @@ final class CodexSessionOriginTests: XCTestCase {
         let official = folder.appendingPathComponent("rollout-" + session + ".jsonl")
         try log(session, origin: "codex-tui", now: now).write(to: official)
         let reader = LocalActivityReader()
+        try CodexHookFixture.announceAll(home: root, at: now)
         let result = await reader.read(home: root, now: now)
         XCTAssertEqual(result.activities.compactMap(\.threadID), [session])
         XCTAssertTrue(ignored.allSatisfy { !result.watchURLs.contains($0) })
@@ -106,56 +116,62 @@ final class CodexSessionOriginTests: XCTestCase {
         let handle = try FileHandle(forWritingTo: revived); try handle.seekToEnd()
         try handle.write(contentsOf: metadata(parentID, origin: "codex-tui", at: ISO8601DateFormatter().string(from: now)))
         try handle.write(contentsOf: Data([10])); try handle.close()
+        try CodexHookFixture.announceAll(home: root, at: now)
         let next = await reader.read(home: root, now: now)
         XCTAssertFalse(next.excludedIDs.contains("local:" + parentID))
         XCTAssertTrue(next.activities.contains { $0.threadID == parentID && !$0.launchedByEmbeddingApp })
     }
 
-    func testTranslationCannotResumeThroughRuntimeOrFollowThroughDesktop() throws {
-        let root = try directory(), file = root.appendingPathComponent("sessions/rollout-" + session + ".jsonl")
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try metadata(session, origin: "@agentclientprotocol/codex-acp", cwd: "/fixture/zotero-chat/translate").write(to: file)
-        final class Sent { var values: [[String: Any]] = [] }
-        let sent = Sent(), remote = "remote-control:synthetic"
-        var desktop = try NativeDesktopSession(hosts: ["local", remote]) { sent.values.append($0) }
-        desktop.localOrigin = { _ in CodexRolloutMetadata.read(file) }
-        try desktop.receive(JSONSerialization.data(withJSONObject: ["type": "response", "method": "initialize", "resultType": "success",
-            "result": ["clientId": "019a0000-0000-7000-8000-0000000000b1"]]))
-        try desktop.discover([.init(host: "local", thread: session), .init(host: remote, thread: session)])
-        let follows = sent.values.filter { $0["method"] as? String == "thread-stream-following-changed" }.compactMap { $0["params"] as? [String: Any] }
-        XCTAssertFalse(follows.contains { $0["hostId"] as? String == "local" && $0["following"] as? Bool == true })
-        XCTAssertTrue(follows.contains { $0["hostId"] as? String == remote && $0["following"] as? Bool == true })
+    func testOriginScanFreezesDuplicateOrderForTwoSecondsIncludingParents() throws {
+        let root = try directory(), manager = FileManager.default
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let days = CodexHookState.dayFolders(home: root, around: now)
+        for folder in days { try manager.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let a = days[0].appendingPathComponent("a-" + session.uppercased() + ".jsonl")
+        let b = days[0].appendingPathComponent("b-" + session + ".jsonl")
+        let agent = days[1].appendingPathComponent("other-" + child + ".jsonl")
+        try metadata(session, origin: "codex-tui").write(to: a)
+        try metadata(session, origin: "embedded").write(to: b)
+        try metadata(child, origin: nil, parent: session).write(to: agent)
+        for file in [a, b] { try manager.setAttributes([.modificationDate: now], ofItemAtPath: file.path) }
+
+        let lookup = CodexOriginLookup(home: root, now: { now })
+        // Trigger a scan for an unrelated ID. The winner for a later lookup
+        // must already be fixed, including a filename tie and case folding.
+        XCTAssertNil(lookup.lookup(UUID().uuidString))
+        try manager.setAttributes([.modificationDate: now.addingTimeInterval(10)], ofItemAtPath: b.path)
+        now.addTimeInterval(1.99)
+        XCTAssertEqual(lookup.lookup(session)?.url.lastPathComponent, a.lastPathComponent)
+        let inherited = try XCTUnwrap(lookup.lookup(child))
+        XCTAssertEqual(inherited.url.lastPathComponent, agent.lastPathComponent)
+        XCTAssertEqual(inherited.parentThreadID, session)
+        XCTAssertFalse(inherited.origin.embedded)
+        now.addTimeInterval(0.01)
+        XCTAssertEqual(lookup.lookup(child)?.origin.embedded, true)
+        XCTAssertEqual(lookup.lookup(session.uppercased())?.url.lastPathComponent, b.lastPathComponent)
+        try manager.removeItem(at: b)
+        XCTAssertNil(lookup.lookup(session), "A vanished winner does not fall through until the next scan")
+        now.addTimeInterval(2)
+        XCTAssertEqual(lookup.lookup(session)?.url.lastPathComponent, a.lastPathComponent)
     }
 
-    func testNativeDesktopCarriesVerifiedLaunchDatesAcrossRefollows() throws {
-        let file = try directory().appendingPathComponent("rollout-" + session + ".jsonl")
-        var launch: Date?
-        var desktop = try NativeDesktopSession(hosts: ["local"]) { _ in }
-        desktop.localOrigin = { _ in
-            .init(origin: .init(embedded: true, ignored: false), url: file, observedAt: launch, parentThreadID: nil)
-        }
-        try desktop.receive(JSONSerialization.data(withJSONObject: ["type": "response", "method": "initialize", "resultType": "success",
-            "result": ["clientId": "019a0000-0000-7000-8000-0000000000b1"]]))
-        try desktop.discover([.init(host: "local", thread: session)])
-
-        var runtime = RuntimeEventState(sourceID: nil, sourceName: nil)
-        runtime.consume(["kind": "status", "connected": true])
-        func publishMetadata() throws {
-            try desktop.publishEvents()
-            for data in desktop.takeFrames() {
-                runtime.consume(try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any]))
-            }
-        }
-        try publishMetadata()
-        runtime.consume(["kind": "runtime", "event": ["method": "turn/started", "threadId": session, "turnId": "synthetic", "at": 201.0]])
-        XCTAssertNil(try XCTUnwrap(runtime.activities.first).hostLaunchAt)
-
-        for seconds in [200.0, 202.0] {
-            launch = Date(timeIntervalSince1970: seconds)
-            try desktop.service(at: XCTUnwrap(desktop.nextServiceDate))
-            try publishMetadata()
-            XCTAssertEqual(try XCTUnwrap(runtime.activities.first).hostLaunchAt, launch)
-        }
+    func testOriginWindowKeepsTheGlobalNewest512EvenForUniqueIDs() throws {
+        let root = try directory(), manager = FileManager.default
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let day = CodexHookState.dayFolders(home: root, around: now)[0]
+        try manager.createDirectory(at: day, withIntermediateDirectories: true)
+        let file = day.appendingPathComponent("rollout-" + session + ".jsonl")
+        try metadata(session, origin: "codex-tui").write(to: file)
+        try manager.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000_000)], ofItemAtPath: file.path)
+        for i in 1...511 { try Data().write(to: day.appendingPathComponent("other-\(i).jsonl")) }
+        let lookup = CodexOriginLookup(home: root, now: { now })
+        XCTAssertEqual(lookup.lookup(session)?.url.lastPathComponent, file.lastPathComponent)
+        try Data().write(to: day.appendingPathComponent("other-512.jsonl"))
+        now.addTimeInterval(2)
+        XCTAssertNil(lookup.lookup(session))
+        try manager.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: file.path)
+        now.addTimeInterval(2)
+        XCTAssertEqual(lookup.lookup(session)?.url.lastPathComponent, file.lastPathComponent)
     }
 
     func testMetadataHeadAndTailKeepTheLatestLaunchAcrossChunkBoundaries() throws {
@@ -172,31 +188,6 @@ final class CodexSessionOriginTests: XCTestCase {
             // The reader passes the header chunk it already read; the result must not change.
             XCTAssertFalse(try XCTUnwrap(CodexRolloutMetadata.read(file, head: data.prefix(32768))).origin.embedded)
         }
-    }
-
-    func testNativePreflightInheritsAnUnsubscribedParentsExclusion() throws {
-        let root = try directory(), format = DateFormatter(); format.dateFormat = "yyyy/MM/dd"
-        let folder = root.appendingPathComponent("sessions/" + format.string(from: Date()))
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try metadata(session, origin: "@agentclientprotocol/codex-acp", cwd: "/fixture/zotero-chat/translate")
-            .write(to: folder.appendingPathComponent("rollout-" + session + ".jsonl"))
-        try metadata(child, origin: nil, parent: session).write(to: folder.appendingPathComponent("rollout-" + child + ".jsonl"))
-        let grandchild = "019a0000-0000-7000-8000-0000000000a3"
-        try metadata(grandchild, origin: "codex-tui", parent: child).write(to: folder.appendingPathComponent("rollout-" + grandchild + ".jsonl"))
-        let lookup = CodexOriginLookup(home: root)
-        XCTAssertTrue(try XCTUnwrap(lookup.lookup(child)).origin.ignored)
-        XCTAssertTrue(try XCTUnwrap(lookup.lookup(grandchild)).origin.ignored)
-        // Restore the excluded root before testing native IPC follow preflight.
-        try metadata(session, origin: "@agentclientprotocol/codex-acp", cwd: "/fixture/zotero-chat/translate")
-            .write(to: folder.appendingPathComponent("rollout-" + session + ".jsonl"))
-        final class Sent { var values: [[String: Any]] = [] }
-        let sent = Sent()
-        var desktop = try NativeDesktopSession(hosts: ["local"]) { sent.values.append($0) }
-        desktop.localOrigin = { lookup.lookup($0) }
-        try desktop.receive(JSONSerialization.data(withJSONObject: ["type": "response", "method": "initialize", "resultType": "success",
-            "result": ["clientId": "019a0000-0000-7000-8000-0000000000b1"]]))
-        try desktop.discover([.init(host: "local", thread: child), .init(host: "local", thread: grandchild)])
-        XCTAssertFalse(sent.values.contains { $0["method"] as? String == "thread-stream-following-changed" })
     }
 
     private func directory() throws -> URL {

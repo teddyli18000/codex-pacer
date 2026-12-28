@@ -33,14 +33,102 @@ struct MainPage<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
-        ScrollView {
+        CueScrollView(fade: .into(MainPalette.page)) {
             VStack(alignment: .leading, spacing: 22) { content }
                 .frame(maxWidth: maxWidth, alignment: .leading)
                 .padding(.horizontal, 32).padding(.top, 22).padding(.bottom, 32)
                 .frame(maxWidth: .infinity)
         }
-        .scrollIndicators(.automatic)
         .background(MainPalette.page)
+    }
+}
+
+/// A vertical scroll view that shows when more lies below, since a trackpad
+/// hides the scroller and the first screen can end right between two cards.
+/// While more than a point is below, its bottom 36 points fade; when it
+/// appears taller than its frame, its scroll indicator flashes once. A page
+/// is a new view each time it opens; the sidebar only with the window.
+struct CueScrollView<Content: View>: View {
+    enum Fade {
+        /// Over a solid background: the bottom blends into that color, clear of the scroller.
+        case into(Color)
+        /// Over a translucent one: the content itself fades out.
+        case clear
+    }
+    let fade: Fade
+    @ViewBuilder let content: Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var contentBottom: CGFloat = 0
+    @State private var viewport: CGFloat = 0
+    @State private var flashes = 0
+    static var fadeHeight: CGFloat { 36 }
+    private static var space: String { "CueScrollView" }
+
+    /// More than a point of the content is still below the visible part.
+    static func hasMoreBelow(contentBottom: CGFloat, viewport: CGFloat) -> Bool { contentBottom - viewport > 1 }
+
+    var body: some View {
+        let more = Self.hasMoreBelow(contentBottom: contentBottom, viewport: viewport)
+        let motion: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.2)
+        ScrollView {
+            content
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.space)).maxY } action: { contentBottom = $0 }
+                .background {
+                    if #available(macOS 15, *) { EmptyView() } else { ScrollerFlash(trigger: flashes) }
+                }
+        }
+        .coordinateSpace(.named(Self.space))
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
+        .scrollIndicators(.automatic)
+        .modifier(IndicatorFlash(trigger: flashes))
+        .overlay(alignment: .bottom) {
+            if case let .into(color) = fade {
+                LinearGradient(colors: [color.opacity(0), color], startPoint: .top, endPoint: .bottom)
+                    .frame(height: Self.fadeHeight)
+                    .padding(.trailing, 16)
+                    .opacity(more ? 1 : 0)
+                    .animation(motion, value: more)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .mask {
+            if case .clear = fade {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .black.opacity(more ? 0 : 1)], startPoint: .top, endPoint: .bottom)
+                        .frame(height: Self.fadeHeight)
+                        .animation(motion, value: more)
+                }
+            } else {
+                Color.black
+            }
+        }
+        .task {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if Self.hasMoreBelow(contentBottom: contentBottom, viewport: viewport) { flashes += 1 }
+        }
+    }
+}
+
+private struct IndicatorFlash: ViewModifier {
+    let trigger: Int
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) { content.scrollIndicatorsFlash(trigger: trigger) } else { content }
+    }
+}
+
+/// macOS 14 has no SwiftUI flash; this sits inside the content and flashes
+/// the scroll view around it.
+private struct ScrollerFlash: NSViewRepresentable {
+    let trigger: Int
+    final class Coordinator { var shown = 0 }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) {
+        guard trigger != context.coordinator.shown else { return }
+        context.coordinator.shown = trigger
+        DispatchQueue.main.async { view.enclosingScrollView?.flashScrollers() }
     }
 }
 
@@ -266,20 +354,29 @@ struct OutlineMenu<Value: Hashable>: View {
     let title: String
     @Binding var selection: Value
     let options: [(Value, String)]
+    var sections: [(String, [(Value, String)])] = []
+    var selectionLabel: String? = nil
+    /// A sound menu lets the user hear the current choice again.
+    var reselectsCurrent = false
     @State private var hovering = false
 
-    private var current: String { options.first { $0.0 == selection }?.1 ?? "—" }
+    private var current: String { selectionLabel ?? options.first { $0.0 == selection }?.1 ?? "—" }
+
+    private func items(_ choices: [(Value, String)]) -> some View {
+        ForEach(choices.indices, id: \.self) { index in
+            let value = choices[index].0
+            Toggle(choices[index].1, isOn: Binding(get: { selection == value }, set: { if $0 || reselectsCurrent { selection = value } }))
+        }
+        .toggleStyle(.automatic)
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         Menu {
-            // One checkable item per choice. The menu takes the card's switch
-            // style unless reset, which split each item in three and greyed it.
-            ForEach(options.indices, id: \.self) { index in
-                let value = options[index].0
-                Toggle(options[index].1, isOn: Binding(get: { selection == value }, set: { if $0 { selection = value } }))
+            items(options)
+            ForEach(sections.indices, id: \.self) { index in
+                Section(sections[index].0) { items(sections[index].1) }
             }
-            .toggleStyle(.automatic)
         } label: {
             HStack(spacing: 6) {
                 Text(current).font(.system(size: 12.5)).lineLimit(1)
@@ -290,7 +387,7 @@ struct OutlineMenu<Value: Hashable>: View {
             .overlay(shape.strokeBorder(Color.primary.opacity(hovering ? 0.28 : 0.16)))
             .contentShape(shape)
         }
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize(horizontal: sections.isEmpty, vertical: true)
         .onHover { hovering = $0 }
         .accessibilityLabel(title)
         .accessibilityValue(current)
@@ -323,6 +420,68 @@ struct CardStatusRow<Action: View>: View {
 extension CardStatusRow where Action == EmptyView {
     init(title: String, state: String, tint: Color, help: String? = nil, detail: String? = nil) {
         self.init(title: title, state: state, tint: tint, help: help, detail: detail, action: { EmptyView() })
+    }
+}
+
+/// A Status card row in the vocabulary every module page shares: green when it
+/// works, gray while under way, orange when the user has to act; at most one
+/// button, anything rarer in the row's ⋯ menu.
+struct ModuleStatusRow<Action: View>: View {
+    let title: String
+    let state: String
+    let tone: ModuleMonitoring.Tone
+    var info: String? = nil
+    var help: String? = nil
+    var detail: String? = nil
+    @ViewBuilder var action: Action
+
+    static func tint(_ tone: ModuleMonitoring.Tone) -> Color {
+        switch tone {
+        case .positive: MainPalette.positive
+        case .neutral: .secondary
+        case .attention: MainPalette.attention
+        }
+    }
+
+    var body: some View {
+        CardRow(title: title, detail: detail, info: info) {
+            HStack(spacing: 7) {
+                Circle().fill(Self.tint(tone)).frame(width: 7, height: 7).accessibilityHidden(true)
+                Text(state).font(.system(size: 12.5))
+                    .foregroundStyle(tone == .attention ? MainPalette.attention : Color.secondary)
+                    .lineLimit(1)
+                action
+            }
+            .help(help ?? "")
+        }
+    }
+}
+
+extension ModuleStatusRow where Action == EmptyView {
+    init(title: String, state: String, tone: ModuleMonitoring.Tone, info: String? = nil, help: String? = nil, detail: String? = nil) {
+        self.init(title: title, state: state, tone: tone, info: info, help: help, detail: detail, action: { EmptyView() })
+    }
+}
+
+/// Task Monitoring, the first row of every module page, with its one action.
+struct ModuleMonitoringRow: View {
+    let monitoring: ModuleMonitoring
+    var info: String? = nil
+    var help: String? = nil
+    var openCodex: () -> Void = {}
+    var retry: () -> Void = {}
+    var rescan: () -> Void = {}
+
+    var body: some View {
+        ModuleStatusRow(title: L10n.text("provider.monitoring"), state: monitoring.text, tone: monitoring.tone,
+                        info: info, help: help, detail: monitoring.detail) {
+            switch monitoring.action {
+            case .openCodex?: Button(L10n.text("codex.hooks.open"), action: openCodex).buttonStyle(.mainProminent)
+            case .retry?: Button(L10n.text("connections.retry"), action: retry).buttonStyle(.main)
+            case .rescan?: Button(L10n.text("settings.rescan"), action: rescan).buttonStyle(.main)
+            case nil: EmptyView()
+            }
+        }
     }
 }
 
@@ -426,17 +585,19 @@ struct MainSegmented<Value: Hashable>: View {
     let options: [(value: Value, title: String)]
     @Binding var selection: Value
     var label: String = ""
-    var expands = false
+    var expandsToFitLabels = false
 
     var body: some View {
-        HStack(spacing: 0) {
+        let layout = expandsToFitLabels ? AnyLayout(ProportionalSegments()) : AnyLayout(HStackLayout(spacing: 0))
+        layout {
             ForEach(Array(options.enumerated()), id: \.offset) { _, option in
                 let selected = option.value == selection
                 Button { selection = option.value } label: {
                     Text(option.title).font(.system(size: 12, weight: selected ? .semibold : .regular))
                         .foregroundStyle(selected ? Color.primary : Color.secondary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 12).frame(maxWidth: expands ? .infinity : nil).frame(height: 24)
+                        .lineLimit(1).minimumScaleFactor(expandsToFitLabels ? 0.85 : 1)
+                        .padding(.horizontal, expandsToFitLabels ? 8 : 12)
+                        .frame(maxWidth: expandsToFitLabels ? .infinity : nil).frame(height: 24)
                         .background(selected ? MainPalette.selectedFill : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .shadow(color: .black.opacity(selected ? 0.12 : 0), radius: 1, y: 0.5)
                         .contentShape(Rectangle())
@@ -447,6 +608,67 @@ struct MainSegmented<Value: Hashable>: View {
         }
         .padding(2)
         .background(MainPalette.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct ProportionalSegments: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let idealSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let idealWidth = idealSizes.reduce(0) { $0 + $1.width }
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? idealWidth
+        return CGSize(width: width, height: idealSizes.map(\.height).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let idealWidths = subviews.map { $0.sizeThatFits(.unspecified).width }
+        let total = idealWidths.reduce(0, +)
+        guard total > 0 else { return }
+        var x = bounds.minX
+        for (subview, idealWidth) in zip(subviews, idealWidths) {
+            let width = bounds.width * idealWidth / total
+            subview.place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading,
+                proposal: ProposedViewSize(width: width, height: bounds.height))
+            x += width
+        }
+    }
+}
+
+/// Tabs that switch a whole page between editors: centered under the page
+/// header, larger than a row's segmented control so they read as the page's
+/// own sections.
+struct MainTabBar<Value: Hashable>: View {
+    let options: [(value: Value, title: String, symbol: String)]
+    @Binding var selection: Value
+    var label: String = ""
+    @Environment(\.pacerAccent) private var accent
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                let selected = option.value == selection
+                Button { selection = option.value } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: option.symbol).font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(selected ? accent : Color.secondary)
+                        Text(option.title).font(.system(size: 13.5, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? Color.primary : Color.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity).frame(height: 32)
+                    .background(selected ? MainPalette.selectedFill : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .shadow(color: .black.opacity(selected ? 0.14 : 0), radius: 1.5, y: 0.5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .frame(width: 380)
+        .background(MainPalette.fill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .frame(maxWidth: .infinity)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(label)
     }

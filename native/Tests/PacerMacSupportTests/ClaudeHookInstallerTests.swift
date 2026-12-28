@@ -3,7 +3,7 @@ import PacerMacSupport
 @testable import PacerCore
 
 final class ClaudeHookInstallerTests: XCTestCase {
-    private let eventNames = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+    private let eventNames = ["SessionStart", "UserPromptSubmit", "PreCompact", "PostCompact", "PreToolUse", "PostToolUse", "PostToolUseFailure",
                               "PermissionRequest", "PermissionDenied", "Stop", "StopFailure", "SessionEnd", "Notification", "SubagentStart",
                               "SubagentStop", "Elicitation", "ElicitationResult"]
 
@@ -344,7 +344,8 @@ final class ClaudeHookInstallerTests: XCTestCase {
         XCTAssertFalse(ClaudeHookInstaller.details(home: fixture.home).hooksConfigured)
     }
 
-    private func runScript(home: URL, mode: String, input: [String: Any], entrypoint: String? = nil) throws -> (stdout: Data, stderr: Data) {
+    private func runScript(home: URL, mode: String, input: [String: Any], entrypoint: String? = nil,
+                           variables: [String: String] = [:]) throws -> (stdout: Data, stderr: Data) {
         let child = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         child.arguments = [home.appendingPathComponent("pacer/hook.py").path, mode, home.path]
@@ -352,6 +353,11 @@ final class ClaudeHookInstallerTests: XCTestCase {
         environment.removeValue(forKey: "CLAUDE_CODE_OAUTH_TOKEN")
         // The test runner may itself run under Claude Code.
         environment["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
+        for name in ["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "DISABLE_AUTO_COMPACT", "DISABLE_COMPACT", "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+                     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "CLAUDE_PROJECT_DIR", "ANTHROPIC_BASE_URL"] {
+            environment.removeValue(forKey: name)
+        }
+        environment.merge(variables) { $1 }
         child.environment = environment
         child.standardInput = stdin; child.standardOutput = stdout; child.standardError = stderr
         try child.run()
@@ -363,11 +369,104 @@ final class ClaudeHookInstallerTests: XCTestCase {
         return result
     }
 
+    func testOnlyRegisteredChildReportsItsOwnSuccessfulProgress() throws {
+        let fixture = try fixture(); defer { try? FileManager.default.removeItem(at: fixture.root) }
+        _ = try ClaudeHookInstaller.install(home: fixture.home)
+        XCTAssertTrue(ClaudeProgressRingSwitch.apply(enabled: true, home: fixture.home))
+        _ = try ClaudeHookInstaller.install(home: fixture.home)
+        func run(_ fields: [String: Any]) throws -> String {
+            let input = ["session_id": "root", "prompt_id": "turn"] as [String: Any]
+            let output = try runScript(home: fixture.home, mode: "hook", input: input.merging(fields) { _, new in new })
+            return String(decoding: output.stdout, as: UTF8.self)
+        }
+        _ = try run(["hook_event_name": "SessionStart", "source": "startup"])
+        XCTAssertTrue(try run(["hook_event_name": "SubagentStart", "agent_id": "child"]).contains("your assigned subtask"))
+        let report: [String: Any] = ["hook_event_name": "PostToolUse", "agent_id": "child", "tool_name": ClaudeHookInstaller.progressTool,
+            "tool_use_id": "tool", "tool_input": ["percent": 35], "tool_response": ["isError": false]]
+        _ = try run(report)
+        _ = try run(report.merging(["agent_id": "unknown"]) { _, new in new })
+        _ = try run(report.merging(["session_id": "another-root"]) { _, new in new })
+        _ = try run(report.merging(["tool_response": ["isError": true]]) { _, new in new })
+        _ = try run(report.merging(["hook_event_name": "PostToolUseFailure"]) { _, new in new })
+        let rows = try Data(contentsOf: fixture.home.appendingPathComponent("pacer/events.jsonl")).split(separator: 10)
+            .compactMap { try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+            .filter { $0["kind"] as? String == "progress" }
+        XCTAssertEqual(rows.compactMap { $0["progress"] as? Int }, [35])
+        XCTAssertEqual(rows.first?["sessionId"] as? String, "child")
+        XCTAssertEqual(rows.first?["parentId"] as? String, "root")
+    }
+
+    func testCodexStopConfirmsItsOwnTurnAndThrottlesSweepsFromOtherSessions() async throws {
+        let fixture = try fixture(); defer { try? FileManager.default.removeItem(at: fixture.root) }
+        _ = try ClaudeHookInstaller.install(home: fixture.home)
+        let fm = FileManager.default, root = ClaudeCodexDelegation.root(home: fixture.home)
+        let runs = root.appendingPathComponent("runs"), stamp = root.appendingPathComponent("sweep.stamp")
+        try fm.createDirectory(at: runs, withIntermediateDirectories: true)
+        try Data().write(to: runs.appendingPathComponent(".admission.lock"))
+        try XCTUnwrap(ClaudeCodexDelegation.runnerScript()).write(to: root.appendingPathComponent("runner.py"))
+        try write(["records": "timed", "recordsHours": 2], to: root.appendingPathComponent("config.json"))
+        let transcript = fixture.root.appendingPathComponent("session.jsonl")
+        let summary = Data(#"{"type":"system","subtype":"stop_hook_summary","preventedContinuation":false,"hookAdditionalContext":[],"hookErrors":[]}"#.utf8) + Data([10])
+        try summary.write(to: transcript)
+        func stop(_ session: String, extra: [String: Any] = [:]) throws {
+            let input: [String: Any] = ["hook_event_name": "Stop", "session_id": session, "transcript_path": transcript.path]
+            let output = try runScript(home: fixture.home, mode: "hook", input: input.merging(extra) { _, new in new })
+            XCTAssertTrue(output.stdout.isEmpty && output.stderr.isEmpty)
+        }
+        let ended = Date().timeIntervalSince1970 - 3 * 3600, run = runs.appendingPathComponent("owner/expired")
+        func expiredRun() throws {
+            try fm.createDirectory(at: run, withIntermediateDirectories: true)
+            try write(["status": "ok", "created": ended - 60, "ended": ended], to: run.appendingPathComponent("meta.json"))
+        }
+        try stop("unrelated")
+        XCTAssertFalse(fm.fileExists(atPath: stamp.path), "The admission lock alone needs no sweep")
+        try expiredRun()
+        let live = runs.appendingPathComponent("unknown-owner/running")
+        try fm.createDirectory(at: live, withIntermediateDirectories: true)
+        try write(["status": "running", "created": Date().timeIntervalSince1970 - 60, "runner": ["pid": ProcessInfo.processInfo.processIdentifier]],
+                  to: live.appendingPathComponent("meta.json"))
+        let fresh = runs.appendingPathComponent("owner/recent")
+        try fm.createDirectory(at: fresh, withIntermediateDirectories: true)
+        try write(["status": "ok", "created": ended, "ended": Date().timeIntervalSince1970], to: fresh.appendingPathComponent("meta.json"))
+        try stop("unrelated", extra: ["background_tasks": [["type": "shell"]]])
+        try stop("unrelated", extra: ["agent_id": "child"])
+        XCTAssertFalse(fm.fileExists(atPath: stamp.path))
+        try stop("unrelated")
+        let swept = try await TestWait.until { !fm.fileExists(atPath: run.path) }
+        XCTAssertTrue(swept, "A session that never used Codex sweeps expired runs")
+        let stamped = try fm.attributesOfItem(atPath: stamp.path)[.modificationDate] as? Date
+        try expiredRun()
+        try stop("another")
+        XCTAssertEqual(try fm.attributesOfItem(atPath: stamp.path)[.modificationDate] as? Date, stamped)
+        XCTAssertTrue(fm.fileExists(atPath: run.path))
+
+        try stop("owner")
+        XCTAssertTrue(fm.fileExists(atPath: run.path), "An earlier summary cannot confirm this Stop")
+        let handle = try FileHandle(forWritingTo: transcript)
+        try handle.seekToEnd(); try handle.write(contentsOf: summary); try handle.close()
+        let confirmed = try await TestWait.until { !fm.fileExists(atPath: run.path) }
+        XCTAssertTrue(confirmed, "The detached cleaner sees the summary written after the hook returned")
+        XCTAssertTrue(fm.fileExists(atPath: fresh.path), "Timed records stay until they expire")
+        XCTAssertTrue(fm.fileExists(atPath: live.appendingPathComponent("meta.json").path))
+        XCTAssertFalse(fm.fileExists(atPath: live.appendingPathComponent("stop").path))
+        try fm.removeItem(at: live.deletingLastPathComponent())
+        try fm.removeItem(at: fresh.deletingLastPathComponent())
+
+        let pending = root.appendingPathComponent("pending-deletes.txt")
+        try Data().write(to: pending)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-601)], ofItemAtPath: stamp.path)
+        try stop("unrelated")
+        let retried = try await TestWait.until { !fm.fileExists(atPath: pending.path) }
+        XCTAssertTrue(retried, "A later Stop retries the queue even with no run folders")
+    }
+
     func testHookAdapterPreservesLifecycleAndAgentRoutingWithoutStdoutOrPrivateContent() throws {
         let fixture = try fixture(); defer { try? FileManager.default.removeItem(at: fixture.root) }
         _ = try ClaudeHookInstaller.install(home: fixture.home)
         let inputs: [[String: Any]] = [
             ["hook_event_name": "UserPromptSubmit", "prompt_id": "prompt-1", "prompt": "PRIVATE prompt"],
+            ["hook_event_name": "PreCompact", "trigger": "manual", "custom_instructions": "PRIVATE fixture"],
+            ["hook_event_name": "PostCompact", "trigger": "manual", "compact_summary": "PRIVATE fixture"],
             ["hook_event_name": "PreToolUse", "tool_use_id": "tool-1", "tool_name": "AskUserQuestion", "tool_input": ["question": "PRIVATE question"]],
             ["hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion", "tool_input": ["question": "PRIVATE question"]],
             ["hook_event_name": "PostToolUse", "tool_use_id": "tool-1", "tool_response": "PRIVATE output"],
@@ -391,7 +490,7 @@ final class ClaudeHookInstallerTests: XCTestCase {
         let events = rows.filter { $0["kind"] as? String != "metadata" }
         // The question's permission asks for a reply; the notification after its
         // answer has no waiting tool left to flag.
-        XCTAssertEqual(events.compactMap { $0["kind"] as? String }, ["prompt", "toolStart", "input", "toolEnd", "subagentStart", "stopRequested", "stopRequested"])
+        XCTAssertEqual(events.compactMap { $0["kind"] as? String }, ["prompt", "preCompact", "postCompact", "toolStart", "input", "toolEnd", "subagentStart", "stopRequested", "stopRequested"])
         XCTAssertEqual(events.first { $0["kind"] as? String == "toolStart" }?["attention"] as? String, "input")
         let child = try XCTUnwrap(events.first { $0["kind"] as? String == "subagentStart" })
         XCTAssertEqual(child["sessionId"] as? String, "agent-1")
@@ -449,6 +548,60 @@ final class ClaudeHookInstallerTests: XCTestCase {
         }
     }
 
+    func testAppAccessDialogStillOpenAfterAMomentWaitsForApproval() async throws {
+        // Claude Desktop shows computer-use access requests in its own dialog, and
+        // Claude Code sends only the tool's start and end for them.
+        let fixture = try fixture(); defer { try? FileManager.default.removeItem(at: fixture.root) }
+        _ = try ClaudeHookInstaller.install(home: fixture.home)
+        let spool = fixture.home.appendingPathComponent("pacer/events.jsonl")
+        func send(_ event: [String: Any]) throws {
+            let common: [String: Any] = ["session_id": "ffffffff-ffff-4fff-8fff-ffffffffffff", "cwd": "/PRIVATE/fixture-project", "prompt_id": "prompt-1"]
+            // runScript reads the hook's output to its end, which the later check must not hold open.
+            _ = try runScript(home: fixture.home, mode: "hook", input: common.merging(event) { _, supplied in supplied })
+        }
+        func rows() -> [[String: Any]] {
+            ((try? Data(contentsOf: spool)) ?? Data()).split(separator: 10).compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+        }
+        func approvals() -> [String] { rows().filter { $0["kind"] as? String == "approval" }.compactMap { $0["itemId"] as? String } }
+        func state() -> ClaudeActivityState {
+            var value = ClaudeActivityState()
+            for line in ((try? Data(contentsOf: spool)) ?? Data()).split(separator: 10) { value.consume(Data(line)) }
+            return value
+        }
+        let access: [String: Any] = ["tool_name": "mcp__computer-use__request_access", "tool_input": ["apps": ["PRIVATE app"], "reason": "PRIVATE reason"]]
+        func tool(_ event: String, _ id: String, _ extra: [String: Any] = [:]) -> [String: Any] {
+            let call: [String: Any] = ["hook_event_name": event, "tool_use_id": id]
+            return access.merging(call.merging(extra) { _, new in new }) { _, new in new }
+        }
+        try send(["hook_event_name": "UserPromptSubmit", "prompt": "PRIVATE prompt"])
+        // Apps already allowed: the request returns at once and showed no dialog.
+        try send(tool("PreToolUse", "tool-granted"))
+        try send(tool("PostToolUse", "tool-granted", ["tool_response": "PRIVATE granted"]))
+        // A long-running tool of another kind asks nothing.
+        try send(["hook_event_name": "PreToolUse", "tool_use_id": "tool-shell", "tool_name": "Bash", "tool_input": ["command": "PRIVATE"]])
+        try send(tool("PreToolUse", "tool-dialog"))
+        XCTAssertEqual(approvals(), [], "The hook returns before its check runs")
+        let asked = try await TestWait.until { approvals() == ["tool-dialog"] }
+        XCTAssertTrue(asked, "A request still open after the wait asks for approval: \(approvals())")
+        XCTAssertEqual(state().attention.map(\.kind), [.approval])
+        XCTAssertEqual(state().activities.first?.phase, .waitingForInput)
+        XCTAssertEqual(rows().first { $0["kind"] as? String == "approval" }?["promptId"] as? String, "prompt-1")
+        try send(tool("PostToolUse", "tool-dialog", ["tool_response": "PRIVATE allowed"]))
+        XCTAssertEqual(state().attention.count, 0, "The tool's end clears the request")
+        XCTAssertEqual(state().activities.first?.phase, .running)
+        // A stop while the dialog is open ends the wait too; the later check then adds nothing.
+        try send(tool("PreToolUse", "tool-stopped"))
+        try send(["hook_event_name": "Stop", "stop_hook_active": false, "background_tasks": []])
+        // So does closing the session: a closed session never comes back as waiting.
+        try send(tool("PreToolUse", "tool-closed"))
+        try send(["hook_event_name": "SessionEnd", "reason": "prompt_input_exit"])
+        try send(tool("PreToolUse", "tool-timed"))
+        let timed = try await TestWait.until { approvals().contains("tool-timed") }
+        XCTAssertTrue(timed, "approvals: \(approvals())")
+        XCTAssertEqual(approvals(), ["tool-dialog", "tool-timed"], "Granted, stopped and closed requests never ask")
+        XCTAssertFalse(String(decoding: (try? Data(contentsOf: spool)) ?? Data(), as: UTF8.self).contains("PRIVATE"))
+    }
+
     func testHooksRecordOnlyWhetherAnAgentSDKAppLaunchedTheSession() throws {
         let fixture = try fixture(); defer { try? FileManager.default.removeItem(at: fixture.root) }
         _ = try ClaudeHookInstaller.install(home: fixture.home)
@@ -472,6 +625,52 @@ final class ClaudeHookInstallerTests: XCTestCase {
         XCTAssertEqual(try send("UserPromptSubmit", entrypoint: nil), [], "No launcher, no claim")
         XCTAssertEqual(state.activities.first?.launchedByEmbeddingApp, false)
         XCTAssertFalse(String(decoding: try Data(contentsOf: fixture.home.appendingPathComponent("pacer/events.jsonl")), as: UTF8.self).contains("sdk-"))
+    }
+
+    func testMetadataCarriesTheAutoCompactWindowFromEnvironmentAndSettings() throws {
+        let fixture = try fixture(); defer { try? FileManager.default.removeItem(at: fixture.root) }
+        _ = try ClaudeHookInstaller.install(home: fixture.home)
+        let project = fixture.root.appendingPathComponent("PRIVATE-project/.claude")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let session = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        var consumed = 0
+        func send(_ event: String, entrypoint: String? = "cli", _ variables: [String: String] = [:]) throws -> [NSDictionary] {
+            let input: [String: Any] = ["session_id": session, "cwd": project.deletingLastPathComponent().path,
+                                        "hook_event_name": event, "prompt_id": "prompt-1"]
+            _ = try runScript(home: fixture.home, mode: "hook", input: input, entrypoint: entrypoint, variables: variables)
+            let lines = try Data(contentsOf: fixture.home.appendingPathComponent("pacer/events.jsonl")).split(separator: 10)
+            defer { consumed = lines.count }
+            return try lines.dropFirst(consumed).compactMap { line in
+                let row = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line)) as? [String: Any])
+                return row["kind"] as? String == "metadata" ? row["compactWindow"] as? NSDictionary : nil
+            }
+        }
+        XCTAssertEqual(try send("UserPromptSubmit"), [[:]], "Nothing set: Claude's auto window")
+        try write(["autoCompactWindow": 300_000, "modelSettings": ["claude-opus-5-5": ["autoCompactWindow": 250_000, "effortLevel": "high"]]],
+                  to: fixture.home.appendingPathComponent("settings.json"))
+        try write(["modelSettings": ["claude-sonnet-5": ["autoCompactWindow": "auto"], "claude-haiku-5-5": ["autoCompactWindow": 99_999]]],
+                  to: project.appendingPathComponent("settings.local.json"))
+        XCTAssertEqual(try send("PreToolUse"), [], "Settings are reread at a prompt, not on every tool")
+        XCTAssertEqual(try send("UserPromptSubmit"), [["default": 300_000, "models": ["claude-opus-5-5": 250_000, "claude-sonnet-5": "auto"]]])
+        try write(["autoCompactWindow": 500_000], to: project.appendingPathComponent("settings.json"))
+        XCTAssertEqual(try send("PreCompact"), [["default": 500_000, "models": ["claude-sonnet-5": "auto"]]],
+                       "A higher file's top-level window replaces lower files' per-model ones")
+        try write(["autoCompactEnabled": false, "oauthAccount": ["emailAddress": "PRIVATE email"]],
+                  to: fixture.home.appendingPathComponent(".claude.json"))
+        try write([:], to: project.appendingPathComponent("settings.json"))
+        try write([:], to: project.appendingPathComponent("settings.local.json"))
+        XCTAssertEqual(try send("UserPromptSubmit"), [["off": true, "default": 300_000, "models": ["claude-opus-5-5": 250_000]]])
+        try write(["autoCompactEnabled": true], to: project.appendingPathComponent("settings.json"))
+        XCTAssertEqual(try send("UserPromptSubmit", ["CLAUDE_CODE_AUTO_COMPACT_WINDOW": "350k", "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "70"]), [["env": 350_000, "no1m": true, "pct": true, "default": 300_000,
+            "models": ["claude-opus-5-5": 250_000]]])
+        XCTAssertEqual(try send("UserPromptSubmit", entrypoint: "claude-desktop", ["CLAUDE_CODE_AUTO_COMPACT_WINDOW": "150k",
+            "DISABLE_COMPACT": "true"]), [["off": true, "default": 300_000, "models": ["claude-opus-5-5": 250_000]]],
+            "Claude Desktop ignores a window under 200K")
+        XCTAssertEqual(try send("UserPromptSubmit", ["CLAUDE_CODE_AUTO_COMPACT_WINDOW": "20000"]), [["env": 100_000, "default": 300_000,
+            "models": ["claude-opus-5-5": 250_000]]], "Below 100K counts as 100K")
+        let spool = String(decoding: try Data(contentsOf: fixture.home.appendingPathComponent("pacer/events.jsonl")), as: UTF8.self)
+        XCTAssertFalse(spool.contains("PRIVATE email") || spool.contains("effortLevel"))
     }
 
     func testStatusLineAdapterCachesOnlyQuotaAndPassesOriginalInputToExistingRenderer() throws {

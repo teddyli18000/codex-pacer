@@ -1,79 +1,177 @@
-<p align="center">
-  <img src="native/Resources/Pacer.png" width="128" height="128" alt="Codex Pacer app icon">
+<a id="readme-top"></a>
+
+<div align="center">
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-title-dark.png">
+  <img src="docs/assets/readme-title-light.png" width="451" alt="Codex Pacer">
+</picture>
 </p>
 
-<h1 align="center">Codex Pacer</h1>
+<h3>The perfect companion for AI coding.</h3>
 
-<p align="center">
-  A Dynamic Island for <b>Codex</b>, <b>Claude Code</b>, <b>DeepSeek Harness</b> and <b>WorkBuddy</b>, on Mac and Windows.<br>
-  See every running task, its progress and your quota without leaving what you're doing.
+No more staring at “Thinking…” or switching windows to see how far it's got.<br>
+Pacer keeps an eye on every task for you, so you stay focused and get more done.
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-agents-dark.png">
+  <img src="docs/assets/readme-agents-light.png" width="958" alt="Works with Codex, Claude Code, DeepSeek Harness, WorkBuddy and Antigravity, with more agents coming">
+</picture>
 </p>
 
-<p align="center">
-  <a href="https://github.com/RyanZhangNTU/codex-pacer/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/RyanZhangNTU/codex-pacer?label=release&color=2f9e8f"></a>
-  <img alt="macOS 14 or later" src="https://img.shields.io/badge/macOS-14%2B-111111?logo=apple">
-  <img alt="Windows 10 or later" src="https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows">
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/github/license/RyanZhangNTU/codex-pacer?color=555555"></a>
-</p>
+<a href="https://github.com/RyanZhangNTU/codex-pacer/releases/latest"><img src="docs/assets/download-mac.png" height="56" alt="Download for macOS"></a>
+&nbsp;
+<a href="https://github.com/RyanZhangNTU/codex-pacer/releases/latest"><img src="docs/assets/download-windows.png" height="56" alt="Download for Windows"></a>
 
-<p align="center">
-  <a href="https://github.com/RyanZhangNTU/codex-pacer/releases/latest"><b>Download</b></a>
-  &nbsp;·&nbsp; <a href="docs/guide.md">User Guide</a>
-  &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a>
-</p>
+[![Latest release](https://raw.githubusercontent.com/RyanZhangNTU/codex-pacer/badges/release.svg)](https://github.com/RyanZhangNTU/codex-pacer/releases/latest)
+[![Downloads](https://raw.githubusercontent.com/RyanZhangNTU/codex-pacer/badges/downloads.svg)](https://github.com/RyanZhangNTU/codex-pacer/releases)
+![macOS 14 or later](docs/assets/badge-macos.svg)
+![Windows 10 or later](docs/assets/badge-windows.svg)
+[![MIT License](docs/assets/badge-license.svg)](LICENSE)
 
-![Codex Pacer with sample data: the collapsed bar's badge shows the average progress, then the expanded island shows each task's progress ring as Codex, Claude Code and DeepSeek Harness report their estimates, a task turns amber when it needs approval, the same moment in black, graphite and Liquid Glass, and each service on its own](docs/assets/demo.webp)
+[Features](#features) · [Supported agents](#supported-agents) · [Install](#install) · [User Guide](docs/guide.md) · [Community](#community) · [简体中文](README.zh-CN.md)
 
-## Features
+<p><img src="docs/assets/readme-hero.png" width="100%" alt="Codex Pacer in the Mac menu bar with sample data: the task count and total speed beside the system icons, and the task list open below with tasks from Antigravity, DeepSeek, Codex on an SSH host and Claude Code, each with a progress ring, speed and model"></p>
 
-- **Progress for every task.** Codex, Claude Code, DeepSeek Harness and WorkBuddy report how much of your request is done. Each task shows it as a ring around its icon, and the collapsed bar can show the average.
-- **Every task in one place.** Tasks on this computer, on your SSH hosts, in WSL, through Codex Remote Control and in Claude's cloud Projects, each with its stage, model, speed and turn time.
-- **Know when you're needed.** A task waiting for your reply or approval turns the island amber, and a finished task stays until you've seen it. System notifications are optional.
-- **Jump back in.** Click a task to open its conversation in the app that runs it.
-- **Quota with pace.** Each service's 5-hour and weekly quota on one ring, with a tick that shows whether you're ahead of or behind an even pace, and a forecast for the reset.
-- **DeepSeek balance and budgets.** Today's spend on a 24-hour dial with the peak-price hours marked, or daily and weekly budgets paced like quota. Spending elsewhere on your account counts too.
-- **WorkBuddy credits.** WorkBuddy and WorkBuddy AI show the month's credits, any extra credits and when they expire, with reminders before they run low or lapse.
-- **Only the services you use.** Settings lists the services found on this computer. Turn on or get the others in the Module Library.
-- **Overview and history.** The main window opens on everything that needs you, with each service's quota history.
-- **English and Simplified Chinese.**
+</div>
 
-## Make it yours
+<a id="features"></a>
 
-![The collapsed bar around the camera: a task badge and output speed on the left, quota rings and a value on the right](docs/assets/collapsed-bar.png)
+## Stop staring at “Thinking…”
 
-Collapsed, Pacer is a slim bar around the camera. **Hover** to expand it, **move away** to collapse it.
+Where your agent only says *Thinking…*, Pacer tells you it's **78% done**, updated live.
 
-- Choose what the bar shows and on which side of the camera, on a live preview.
-- Four sizes, and black, graphite or Liquid Glass.
-- Keep it at the top center as an island, or drag it anywhere and let it snap to an edge. Each display remembers its own place.
+<p><img src="docs/assets/readme-progress.png" width="100%" alt="Pacer's task icon through one task: 12% while thinking, 45% while running a tool, 78% while writing a reply and a check at 100%; with three tasks it shows 3 and their average progress"></p>
 
-![Collapsed Bar settings: the bar on a live preview above the component library, with the selected component's options](docs/assets/settings-collapsed-bar.png)
+- **The ring is the progress.** Your agent reports how much of your request is done, and the ring fills toward 100%. One glance tells you whether to wait or go do something else.
+- **The icon is the step.** Thinking, running a tool or writing a reply.
+- **A check when it's done,** amber when it needs you.
+- **Several tasks?** The number is how many are running, and the ring is their average progress.
+
+**See the context fill up.** The circle inside each task's icon fills as the conversation uses its context, and shows when the agent compacts it.
+
+<p><img src="docs/assets/readme-context.png" width="100%" alt="A task icon whose inner circle is 20%, 55% and 88% full as the conversation uses its context, then compacting"></p>
+
+## Smooth animations, clear alerts
+
+When a task finishes or needs you, an alert glides in under the menu bar. Click it to go straight back to that conversation.
+
+<p><img src="docs/assets/readme-alert.png" width="100%" alt="An alert under the menu bar: the Claude task “Refactor the sign-in flow” needs approval, with its model, speed and time, and Pacer's task icon turned amber"></p>
+
+## No more switching windows
+
+Every agent's tasks share one list, whether they run on this computer, an SSH host, WSL or the cloud. Click one to jump straight back to its window.
+
+<p><img src="docs/assets/readme-switch.png" width="100%" alt="Clicking the Claude task in Pacer's list brings its conversation window to the front"></p>
+
+## How much is left, and how fast it's going
+
+Each quota is one ring: the 5-hour window on top, the week below. A tick marks an even pace, so you know early when you're using it too fast. DeepSeek balance, WorkBuddy credits and Antigravity quota are here too.
+
+<p><img src="docs/assets/readme-quota.png" width="100%" alt="Codex, Claude and Antigravity quota under the menu bar: each ring shows the 5-hour and weekly windows with a pace tick, and Codex shows its banked resets"></p>
+
+## Subagents show their progress too
+
+Subagents from Claude Code, Codex and Antigravity sit under their task, each with its own progress ring and context.
+
+<p><img src="docs/assets/readme-subagents.png" width="100%" alt="A Claude task with its two subagents under it, each with its own progress ring and speed"></p>
+
+<a id="collab"></a>
+
+## Claude calls Codex (Beta)
+
+Turn on **Claude calls Codex** in **Settings → Collaboration**, then just ask Claude, for example "have Codex review this change". Each Codex run shows under the Claude task that started it, with its own progress, speed and model.
+
+<p><img src="docs/assets/readme-collab.png" width="100%" alt="A Claude task with two Codex runs under it, a review and a task, each with its own progress ring, speed and model"></p>
+
+## Put it anywhere, make it yours
+
+Show separate icons in the menu bar, the percent inside the ring, or just one icon.
+
+<p><img src="docs/assets/readme-layouts.png" width="100%" alt="Three menu bar layouts: separate icons for tasks, quota and speed; the average percent inside the ring with the speed; and one icon"></p>
+
+Prefer the notch? Make Pacer an island at the top of the screen. It can tuck away while nothing runs.
+
+<p><img src="docs/assets/readme-island.png" width="100%" alt="Pacer as an island around the notch: the task count and speed on the left, Codex quota on the right"></p>
+
+Or drag it anywhere, and it snaps to the side or the bottom of the screen. On Windows, keep it in the taskbar. Choose black, graphite or Liquid Glass, and one of four sizes.
+
+<p><img src="docs/assets/readme-forms.png" width="100%" alt="The collapsed bar floating over a window, snapped to the side of the screen, and snapped to the bottom"></p>
+
+<a id="supported-agents"></a>
+
+## Supported agents
+
+All of them get the progress ring, alerts, speed and model.
+
+| | Follows tasks in | Usage |
+| --- | --- | --- |
+| **Codex** | App, CLI, SSH, WSL¹, Dot tasks | 5-hour and weekly quota, pace, forecast, banked resets |
+| **Claude Code** | App, CLI, SSH, WSL¹, cloud Projects | 5-hour and weekly quota, pace, forecast |
+| **DeepSeek Harness** | App, CLI | Balance, today's spend by the hour, budgets, estimated cost of each turn |
+| **WorkBuddy** | WorkBuddy and WorkBuddy AI | Monthly and extra credits, expiry reminders, credits of each turn |
+| **Antigravity** | App, CLI, SSH | Short-term and weekly quota by model group |
+
+<sub>¹ On Windows.</sub>
+
+**More agents are on the way.** Want one sooner? [Tell us](https://github.com/RyanZhangNTU/codex-pacer/issues/new?template=feature_request.yml).
+
+<a id="install"></a>
 
 ## Install
 
-**Mac.** Download the DMG from the [latest release](https://github.com/RyanZhangNTU/codex-pacer/releases/latest), open it and drag **Codex Pacer** into **Applications**. The app is notarized by Apple.
+<table>
+<tr>
+<td width="50%" valign="top">
 
-**Windows.** Download the `x64` installer, or `arm64` on an ARM PC, and run it. No administrator rights are needed. The installer isn't code signed yet, so if SmartScreen appears, choose **More info → Run anyway**.
+<a href="https://github.com/RyanZhangNTU/codex-pacer/releases/latest"><img src="docs/assets/download-mac.png" height="48" alt="Download for macOS"></a>
 
-On first launch a short guide helps you pick a layout and the services to follow. Pacer then updates itself; check any time in **Help & Updates**.
+Open the DMG and drag **Codex Pacer** into **Applications**.
 
-## Requirements
+<sub>macOS 14 or later, Apple silicon or Intel. Notarized by Apple.</sub>
 
-- macOS 14 or later (Apple silicon or Intel), or Windows 10 version 2004 or later (x64 or ARM64). Liquid Glass needs macOS 26 or Windows 11 22H2.
-- At least one of Codex, Claude Code, DeepSeek Harness or WorkBuddy, installed and signed in.
-- For SSH hosts: SSH access without a password prompt, and Python 3 on the host.
+</td>
+<td width="50%" valign="top">
+
+<a href="https://github.com/RyanZhangNTU/codex-pacer/releases/latest"><img src="docs/assets/download-windows.png" height="48" alt="Download for Windows"></a>
+
+Run the `x64` installer, or `arm64` on an ARM PC. No administrator rights needed.
+
+<sub>Windows 10 version 2004 or later, x64 or ARM64.</sub>
+
+</td>
+</tr>
+</table>
+
+> [!NOTE]
+> The Windows installer isn't code signed yet. If SmartScreen appears, choose **More info → Run anyway**.
+
+On first launch, a short guide helps you pick a layout and the agents to follow. Pacer then keeps itself up to date. You need at least one of Codex, Claude Code, DeepSeek Harness, WorkBuddy or Antigravity, installed and signed in. Liquid Glass needs macOS 26 or Windows 11 22H2.
+
+<a id="community"></a>
+
+## Community
+
+- **Bugs and ideas:** [open an issue](https://github.com/RyanZhangNTU/codex-pacer/issues/new/choose).
+- **QQ group (Chinese):** [1131553244](https://qm.qq.com/q/5AieQJsCWY)
 
 ## Privacy
 
-- No account and no analytics. Pacer reads the logs your agents already write and keeps only what the island shows: task titles, stages, timing and token counts. It never keeps your prompts or replies.
-- Claude, DeepSeek and WorkBuddy sign in inside Pacer's own window. Pacer never reads other apps' passwords or browser cookies.
-- Anything Pacer adds to your agents' settings is removed when you turn that feature off.
-- **Hide Project Names** keeps task titles off screen when you share it.
+- **No account, no analytics.** Pacer reads the logs your agents already write and keeps only what it shows you: task titles, stages, timing and token counts. It never keeps your prompts or replies.
+- **Your sign-ins stay in Pacer.** Claude, DeepSeek and WorkBuddy sign in inside Pacer's own window. Pacer never reads other apps' passwords or browser cookies.
+- **Nothing left behind.** Anything Pacer adds to your agents' settings is removed when you turn that feature off. **Hide Project Names** keeps task titles off screen when you share it.
 
 ## Contributing
 
-Bug reports and ideas are welcome in [Issues](https://github.com/RyanZhangNTU/codex-pacer/issues). To build from source or send a pull request, start with [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately as described in [SECURITY.md](SECURITY.md).
+To build from source or send a pull request, start with [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately as described in [SECURITY.md](SECURITY.md).
 
-## License
+<div align="center">
+<br>
 
-[MIT](LICENSE). Codex Pacer is an independent project and is not affiliated with OpenAI, Anthropic, DeepSeek or Tencent. Codex, Claude, DeepSeek and WorkBuddy are trademarks of their respective owners. Codex Pacer includes the decompression part of [Zstandard](https://github.com/facebook/zstd) (BSD license).
+<sub>[MIT](LICENSE). Codex Pacer is an independent project and is not affiliated with OpenAI, Anthropic, DeepSeek or Tencent.<br>Codex, Claude, DeepSeek and WorkBuddy are trademarks of their respective owners. Codex Pacer includes the decompression part of [Zstandard](https://github.com/facebook/zstd) (BSD license).</sub>
+
+<sub>[Back to top ↑](#readme-top)</sub>
+
+</div>

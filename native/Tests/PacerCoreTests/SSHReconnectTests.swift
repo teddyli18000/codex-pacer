@@ -63,20 +63,16 @@ final class SSHReconnectTests: XCTestCase {
     func testCodexReconnectsOnlyFailedSSHHelpersAndKeepsLiveOnesAndWSL() async throws {
         let launcher = Launcher()
         let targets = [target("down"), target("up"), target("distro", id: ConnectionSource.wslPrefix + "distro")]
-        let monitor = RealtimeActivityMonitor(controlCatalog: RemoteControlCatalog(fetch: { _ in throw CodexClientError.invalidResponse },
-            files: TestFileSystem(), makeClient: { _ in nil }), services: .init(
-            desktopAvailable: { _ in false }, controlAvailable: { _ in false },
-            makeDesktop: { _, _, _, _, _, _ in fatalError("no Desktop in this test") }, processes: launcher,
-            python: URL(fileURLWithPath: "/fixture/python"), ssh: URL(fileURLWithPath: "/fixture/ssh"),
+        let monitor = RealtimeActivityMonitor(services: .init(processes: launcher, ssh: URL(fileURLWithPath: "/fixture/ssh"),
             sshTargets: { _ in targets }, sshArguments: { ["-T", "--", $0.alias] }))
         let home = home()
-        await monitor.startAsync(home: home, includeSSH: true, includeRemoteControl: false) { _ in }
+        await monitor.startAsync(home: home, includeSSH: true) { _ in }
         XCTAssertEqual(launcher.children.count, 3)
         let up = try XCTUnwrap(launcher.launches("up").first)
         await up.output(try line(["kind": "status", "connected": true, "attached": 0]))
         // The VPN is down: these helpers die before their first frame.
         for alias in ["down", "distro"] { await launcher.launches(alias)[0].ended() }
-        await monitor.startAsync(home: home, includeSSH: true, includeRemoteControl: false) { _ in }
+        await monitor.startAsync(home: home, includeSSH: true) { _ in }
         XCTAssertEqual(launcher.children.count, 3, "The routine 30-second discovery keeps the backoff")
 
         await monitor.reconnectUnreachableSSH()
@@ -86,6 +82,37 @@ final class SSHReconnectTests: XCTestCase {
         XCTAssertEqual(up.closeCount, 0, "A live helper keeps its connection and state")
         await monitor.reconnectUnreachableSSH()
         XCTAssertEqual(launcher.launches("down").count, 2, "A helper already reconnecting is not started twice")
+        let off = SSHHostMonitoring(offIDs: [targets[0].id])
+        await launcher.launches("down")[1].ended()
+        await monitor.updateSSHMonitoring(off)
+        await monitor.reconnectUnreachableSSH()
+        XCTAssertEqual(launcher.launches("down").count, 2)
+        await monitor.updateSSHMonitoring(.init())
+        XCTAssertEqual(launcher.launches("down").count, 3, "Re-enabling bypasses the previous backoff")
+        XCTAssertEqual(up.closeCount, 0)
+        await monitor.shutdown()
+    }
+
+    func testManagedSSHUsesItsDestinationAndKeepsItsDesktopIDAfterFailure() async throws {
+        let launcher = Launcher()
+        let managed = RemoteActivityTarget(id: "remote-ssh-codex-managed:fixture", name: "Build server",
+            alias: "codex-fixture", home: "~/.codex", sshDestination: "fixture@build.example.test")
+        let monitor = RealtimeActivityMonitor(services: .init(processes: launcher, ssh: URL(fileURLWithPath: "/fixture/ssh"),
+            sshTargets: { _ in [managed] }, sshArguments: { $0.sshArguments(validDestination: { $0 == "fixture@build.example.test" }) }))
+        await monitor.startAsync(home: home()) { _ in }
+        let child = try XCTUnwrap(launcher.launches("fixture@build.example.test").first)
+        XCTAssertTrue(launcher.launches(managed.alias).isEmpty)
+        await child.output(try line(["kind": "status", "connected": true, "attached": 1]))
+        let connected = await monitor.statuses()[managed.id]
+        XCTAssertEqual(connected?.sourceName, managed.name)
+        XCTAssertEqual(connected?.attachedThreads, 1)
+
+        await child.ended()
+        let failed = await monitor.statuses()[managed.id]
+        XCTAssertEqual(failed?.sourceName, managed.name)
+        XCTAssertEqual(failed?.hasConnectionFailure, true)
+        await monitor.reconnectUnreachableSSH()
+        XCTAssertEqual(launcher.launches("fixture@build.example.test").count, 2)
         await monitor.shutdown()
     }
 
@@ -113,8 +140,19 @@ final class SSHReconnectTests: XCTestCase {
         XCTAssertEqual(up.closeCount, 0, "A live helper keeps its connection and state")
         let statuses = await monitor.statuses()
         XCTAssertEqual(statuses["remote-ssh-discovered:up"]?.connected, true)
+        let off = SSHHostMonitoring(offIDs: [targets[0].id])
+        let replacement = try XCTUnwrap(launcher.launches("down").last)
+        await monitor.updateRemoteTargets(off.monitored(targets))
+        XCTAssertEqual(replacement.closeCount, 1, "Switching off closes the live reader")
+        await replacement.ended()
+        await monitor.reconnectUnreachableSSH()
+        await monitor.refresh(remoteTargetID: targets[0].id)
+        XCTAssertEqual(launcher.launches("down").count, 2, "Late EOF, network changes and manual retry cannot restart it")
+        await monitor.updateRemoteTargets(targets)
+        XCTAssertEqual(launcher.launches("down").count, 3)
+        XCTAssertEqual(up.closeCount, 0)
         await monitor.shutdown()
         await monitor.reconnectUnreachableSSH()
-        XCTAssertEqual(launcher.children.count, 5)
+        XCTAssertEqual(launcher.children.count, 6)
     }
 }

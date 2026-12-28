@@ -1,13 +1,32 @@
 import Foundation
 
+package struct MissedProgressConversation: Codable, Equatable, Sendable {
+    package let id: String
+    package let firstInputAt: Date
+
+    package init(id: String, firstInputAt: Date) {
+        self.id = id
+        self.firstInputAt = firstInputAt
+    }
+}
+
 /// A provider's bounded projection after reconciling its own logs and streams.
 public struct HarnessActivity: Equatable, Sendable {
     public var activities: [SessionActivity]
     public var requests: [PendingAttentionRequest]
     public var status: HarnessSourceStatus?
+    package var requestsProgressApproval: Bool { requests.contains(where: \.requestsProgressApproval) }
+    /// Only agy asks: the request waits in a terminal, not in the app.
+    package var requestsProgressApprovalInTerminal: Bool {
+        requests.contains { $0.requestsProgressApproval } &&
+            requests.filter(\.requestsProgressApproval).allSatisfy { AntigravitySession.isCLI($0.threadID) }
+    }
+    package var missedProgressConversation: MissedProgressConversation?
     package var scope: String?
     package var conversationURLs: [String: URL] = [:]
     package var usage: HarnessUsage?
+    /// SSH hosts this module reads, by connection ID, for the Connections page.
+    package var remoteStatuses: [String: RuntimeStreamStatus] = [:]
 
     public init(activities: [SessionActivity] = [], requests: [PendingAttentionRequest] = [], status: HarnessSourceStatus? = nil) {
         self.activities = activities
@@ -100,6 +119,7 @@ package struct LocalHarnessDefinition: Sendable {
     package let descriptor: HarnessDescriptor
     package let platforms: Set<HarnessPlatform>
     package let home: String
+    package var detectsDataDirectory = false
     package let dataFile: String
     package let windowsExecutables: [String]
     package var macApplicationNames: [String] = []
@@ -111,15 +131,36 @@ package struct LocalHarnessDefinition: Sendable {
     /// The app's own page for its connectors, under the conversation scheme.
     package var connectorsPath: String?
     package var progressConfigFile: String?
+    package var installsProgressPlugin = false
+
+    package func progressTarget(dataHome: URL, reporter: String, enabled: Bool,
+                                userHome: URL = FileManager.default.homeDirectoryForCurrentUser) -> LocalHarnessProgressSetup.Target? {
+        if installsProgressPlugin {
+            return .init(pluginProfile: userHome, reporter: reporter, enabled: enabled)
+        }
+        guard let progressConfigFile else { return nil }
+        return .init(home: dataHome, configFile: progressConfigFile, reporter: reporter, enabled: enabled, ruleDirectory: progressRuleDirectory)
+    }
+
     package var progressRuleDirectory: String?
     package var progressConnection: LocalHarnessProgressSetup.ConnectionReader?
     /// The app's own log, under its data folder, where it notes opening its
     /// custom connectors (`HarnessAppLog`).
     package var appLogFile: String?
+    /// A command-line edition with its own data folder under the user's home, as agy
+    /// keeps `~/.gemini/antigravity-cli`. Its command or folder counts as an installation.
+    package var cliCommand: String?
+    package var cliHome: String?
+    /// The command's Windows locations under `%LOCALAPPDATA%`.
+    package var windowsCLIExecutables: [String] = []
     let makeMonitor: @Sendable (LocalHarnessIO) -> any LocalHarnessMonitor
 
     package func defaultHome(userHome: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         userHome.appendingPathComponent(home, isDirectory: true)
+    }
+
+    package func defaultCLIHome(userHome: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL? {
+        cliHome.map { userHome.appendingPathComponent($0, isDirectory: true) }
     }
 
     package var homeEnvironmentKey: String {
@@ -130,6 +171,7 @@ package struct LocalHarnessDefinition: Sendable {
     /// folder: it covers portable copies and custom install folders.
     package func hasLocalData(home: URL) -> Bool {
         var isDirectory: ObjCBool = false
+        if detectsDataDirectory { return FileManager.default.fileExists(atPath: home.path, isDirectory: &isDirectory) && isDirectory.boolValue }
         return FileManager.default.fileExists(atPath: home.appendingPathComponent(dataFile).path, isDirectory: &isDirectory) && !isDirectory.boolValue
     }
     package func resolveHome(override: String?, isAbsolute: (String) -> Bool,
@@ -147,8 +189,17 @@ package struct LocalHarnessIO: Sendable {
     let events: any ActivityFileEvents
     let now: @Sendable () -> Date
 
-    package init(files: any PlatformFileSystem, events: any ActivityFileEvents, now: @escaping @Sendable () -> Date) {
-        self.files = files; self.events = events; self.now = now
+    let antigravity: (any AntigravityLocalHost)?
+    /// The agy CLI's own data folder (`~/.gemini/antigravity-cli`). Hosts pass the
+    /// user's; tests and demos pass an isolated one or none, which reads no CLI tasks.
+    let antigravityCLIHome: URL?
+    /// SSH for Antigravity's App and CLI folders on hosts; nil reads none.
+    let antigravityRemote: AntigravityRemoteIO?
+
+    package init(files: any PlatformFileSystem, events: any ActivityFileEvents, antigravity: (any AntigravityLocalHost)? = nil,
+                 antigravityCLIHome: URL? = nil, antigravityRemote: AntigravityRemoteIO? = nil, now: @escaping @Sendable () -> Date) {
+        self.files = files; self.events = events; self.now = now; self.antigravity = antigravity
+        self.antigravityCLIHome = antigravityCLIHome; self.antigravityRemote = antigravityRemote
     }
 }
 
@@ -157,6 +208,15 @@ package protocol LocalHarnessMonitor: Sendable {
     func refresh() async
     func updatePolicy(_ policy: ActivityRefreshPolicy) async
     func stop() async
+    /// SSH hosts to read as well, for modules that read hosts.
+    func updateRemoteTargets(_ targets: [RemoteActivityTarget]) async
+    /// Whether the module's progress ring is on, for its plugin on SSH hosts.
+    func updateRemoteProgress(_ enabled: Bool) async
+}
+
+package extension LocalHarnessMonitor {
+    func updateRemoteTargets(_ targets: [RemoteActivityTarget]) async {}
+    func updateRemoteProgress(_ enabled: Bool) async {}
 }
 
 /// Converts complete local observations to ordered updates. A full projection
@@ -192,7 +252,8 @@ package struct HarnessActivityFeed: Sendable {
                     removedActivityIDs: Set(rows.keys).subtracting(value.activities.map(\.id)),
                     requests: value.requests.filter { requests[$0.id] != $0 },
                     removedRequestIDs: Set(requests.keys).subtracting(value.requests.map(\.id)),
-                    status: value.status, conversationURLs: value.conversationURLs == previous.conversationURLs ? nil : value.conversationURLs,
+                    status: value.status, missedProgressConversation: value.missedProgressConversation,
+                    conversationURLs: value.conversationURLs == previous.conversationURLs ? nil : value.conversationURLs,
                     usage: value.usage == previous.usage ? .unchanged : .replace(value.usage)
                 ))
             }
@@ -227,7 +288,8 @@ package struct LocalHarnessMonitors: Sendable {
         let id = definition.descriptor.id
         if let monitor = monitors[id] { return monitor }
         let events = HarnessWatchBudget.Events(provider: id, underlying: io.events, budget: budget)
-        let monitor = definition.makeMonitor(.init(files: io.files, events: events, now: io.now))
+        let monitor = definition.makeMonitor(.init(files: io.files, events: events, antigravity: io.antigravity,
+                                                   antigravityCLIHome: io.antigravityCLIHome, antigravityRemote: io.antigravityRemote, now: io.now))
         monitors[id] = monitor
         return monitor
     }

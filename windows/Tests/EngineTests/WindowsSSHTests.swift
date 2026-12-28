@@ -1,5 +1,8 @@
 import Foundation
 import XCTest
+#if os(Windows)
+import WinSDK
+#endif
 @testable import PacerCore
 @testable import PacerEngineSupport
 
@@ -27,10 +30,6 @@ private actor SSHRuntimeFrames {
     func count() -> Int { rows.count }
     func last() -> SessionActivity? { rows.last }
 }
-private struct SSHUnusedDesktop: DesktopActivityChannel {
-    func start() {}; func setHosts(_ hosts: Set<String>) {}; func discover(_ threads: [String]) {}
-    func setBatchInterval(_ seconds: TimeInterval, flushPending: Bool) {}; func stop() {}
-}
 private final class SSHEngineCapture: @unchecked Sendable {
     private let lock = NSLock()
     private var data: [Data] = []
@@ -54,6 +53,21 @@ final class WindowsSSHTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: value).write(to: file)
     }
     private func target() -> RemoteActivityTarget { .init(id: "remote-ssh-discovered:alias-a", name: "Synthetic", alias: "alias-a", home: "~/.codex") }
+    /// Processes the synthetic ssh started as connections, not route lookups.
+    private func helperPIDs(_ root: URL) -> [UInt32] {
+        ((try? String(contentsOf: root.appendingPathComponent("calls.jsonl"), encoding: .utf8)) ?? "").split(separator: "\n").compactMap { line in
+            guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], row["lookup"] as? Bool == false else { return nil }
+            return (row["pid"] as? NSNumber)?.uint32Value
+        }
+    }
+    #if os(Windows)
+    private func running(_ pid: UInt32) -> Bool {
+        guard let handle = OpenProcess(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), false, pid) else { return false }
+        defer { CloseHandle(handle) }
+        var code: DWORD = 0
+        return GetExitCodeProcess(handle, &code) && code == DWORD(STILL_ACTIVE)
+    }
+    #endif
     private func wait(_ condition: @escaping () async -> Bool) async throws {
         if try await TestWait.until(condition) { return }
         XCTFail("Synthetic SSH boundary was not reached"); throw CodexClientError.invalidResponse
@@ -144,19 +158,16 @@ final class WindowsSSHTests: XCTestCase {
             ["method": "turn/completed", "threadId": thread, "turnId": "turn", "at": now + 1, "status": "completed"]]]]
         let bytes = try rows.reduce(into: Data()) { $0 += try JSONSerialization.data(withJSONObject: $1) + Data([10]) }
         try bytes.write(to: root.appendingPathComponent("frames.jsonl"))
-        let catalog = RemoteControlCatalog(fetch: { _ in throw CodexClientError.invalidResponse }, files: WindowsFileSystem(), makeClient: { _ in nil })
-        let monitor = RealtimeActivityMonitor(controlCatalog: catalog, services: .init(desktopAvailable: { _ in false }, controlAvailable: { _ in false },
-            makeDesktop: { _, _, _, _, _, _ in SSHUnusedDesktop() }, processes: WindowsSSHProcessLauncher(ssh: ssh, environment: environment),
-            python: ssh, ssh: ssh, sshTargets: { _ in [remote] }, sshArguments: { WindowsSSHServices.arguments($0) }), retryInterval: 0.05)
+        let monitor = RealtimeActivityMonitor(services: .init(processes: WindowsSSHProcessLauncher(ssh: ssh, environment: environment), ssh: ssh, sshTargets: { _ in [remote] }, sshArguments: { WindowsSSHServices.arguments($0) }), retryInterval: 0.05)
         let home = root.appendingPathComponent("local")
-        await monitor.startAsync(home: home, includeRemoteControl: false) { await frames.append($0) }
+        await monitor.startAsync(home: home) { await frames.append($0) }
         try await wait { await frames.latest()?.activities.first?.phase == .completed }
         let latest = await frames.latest(); XCTAssertEqual(latest?.activities.first?.sourceHostID, remote.id)
-        XCTAssertEqual(latest?.activities.first?.threadID, thread); XCTAssertTrue(latest?.attention.isEmpty == true)
-        await monitor.startAsync(home: home, includeSSH: false, includeRemoteControl: false) { await frames.append($0) }
+        XCTAssertEqual(latest?.activities.first?.threadID, thread)
+        await monitor.startAsync(home: home, includeSSH: false) { await frames.append($0) }
         let disabled = await monitor.statuses(); XCTAssertNil(disabled[remote.id])
         try Data().write(to: root.appendingPathComponent("disconnect"))
-        await monitor.startAsync(home: home, includeRemoteControl: false) { await frames.append($0) }
+        await monitor.startAsync(home: home) { await frames.append($0) }
         try await wait { await monitor.statuses()[remote.id]?.connected == false }
         try FileManager.default.removeItem(at: root.appendingPathComponent("disconnect"))
         try await wait { await monitor.statuses()[remote.id]?.connected == true }
@@ -165,7 +176,7 @@ final class WindowsSSHTests: XCTestCase {
         let after = await frames.count(); XCTAssertEqual(after, count, "A sleeping/stopped source cannot publish late frames")
         let calls = try String(contentsOf: root.appendingPathComponent("calls.jsonl"), encoding: .utf8)
         XCTAssertFalse(calls.contains("prompt")); XCTAssertFalse(calls.contains("PRIVATE TASK"))
-        await monitor.startAsync(home: home, includeRemoteControl: false) { await frames.append($0) }
+        await monitor.startAsync(home: home) { await frames.append($0) }
         try await wait { await monitor.statuses()[remote.id]?.connected == true }
         await monitor.shutdown()
     }
@@ -229,6 +240,63 @@ final class WindowsSSHTests: XCTestCase {
         input.remoteTarget = .init(id: "other", name: "", alias: "alias-a", home: "")
         XCTAssertThrowsError(try WindowsActivityNavigation.resolve(input))
     }
+    func testClaudeOnlySSHSourceProjectsADelegatedCodexRunAndRevokesItOnDisable() async throws {
+        let (root, ssh, environment) = try fixture(), capture = SSHEngineCapture()
+        let desktop = root.appendingPathComponent("desktop.json"), claude = root.appendingPathComponent("claude")
+        try FileManager.default.createDirectory(at: claude, withIntermediateDirectories: true)
+        try write(["configs":[["sshHost":"alias-a"]]], to: desktop)
+        let now = Date(), at = now.timeIntervalSince1970, stamp = ISO8601DateFormatter().string(from: now)
+        let rows: [[String: Any]] = [
+            ["kind":"status","connected":true,"claudeHome":true],
+            ["kind":"claudeBatch","records":[["kind":"prompt","origin":"hook","sessionId":"owner","promptId":"turn","at":at]]],
+            ["kind":"delegationLedger","removed":[],"runs":[["run":String(repeating:"a",count:64),"session":"owner","thread":thread,
+                "mode":"task","status":"running","childThreads":[],"created":at,"worktree":false,"write":false,
+                "label":"Fix\tthe  SSH\nrow"] as [String: Any]]],
+            ["kind":"delegationThreads","threads":[thread]],
+            ["kind":"delegationActivity","thread":thread,"reset":true,"records":[
+                ["type":"session_meta","timestamp":stamp,"payload":["id":thread,"embedded":true,"ignoredSession":false,"delegated":true] as [String: Any]],
+                ["type":"event_msg","timestamp":stamp,"payload":["type":"task_started","turn_id":"turn"]]]]]
+        let bytes = try rows.reduce(into: Data()) { $0 += try JSONSerialization.data(withJSONObject: $1) + Data([10]) }
+        try bytes.write(to: root.appendingPathComponent("frames.jsonl"))
+        let services = WindowsSSHServices(ssh: ssh, userHome: root, desktopFile: desktop, environment: environment,
+            resolve: { _, _ in .init(hostname: "same.example", user: "fixture", port: 22) })
+        actor Stops {
+            var calls: [ClaudeCodexDelegation.RunReference] = []
+            func record(_ ref: ClaudeCodexDelegation.RunReference) { calls.append(ref) }
+        }
+        let stops = Stops()
+        let setup = EngineClaudeRemoteServices(digest: { _ in "fixture" },
+            install: { _, _, _, _ in .init(hooksConfigured: true, telemetryConfigured: true, statusLineConfigured: true) },
+            stopDelegation: { target, ref in
+                guard target.alias == "alias-a" else { return false }
+                await stops.record(ref); return true
+            }, shutdown: {}, loadDigests: { [:] }, saveDigests: { _ in })
+        let runtime = EngineRuntime(demo: false, dismissalStore: nil, desktopServices: .init(), sshServices: services,
+            claudeRemoteServices: setup, output: { capture.append($0) })
+        func command(_ method: String, _ params: [String: Any]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["protocolVersion":1,"id":UUID().uuidString,"method":method,"params":params])
+        }
+        _ = await runtime.receive(try command("initialize", ["enabledProviders":["claude","codex"],"claudeHome":WindowsCodexExecutableDiscovery.path(claude),
+            "codexHome":WindowsCodexExecutableDiscovery.path(root.appendingPathComponent("codex"))]))
+        try await wait { capture.snapshot()?.presentation.rows.first?.delegations?.count == 1 }
+        let rowsOn = try XCTUnwrap(capture.snapshot()?.presentation.rows)
+        XCTAssertEqual(rowsOn.count, 1); XCTAssertEqual(rowsOn[0].delegations?.first?.parentID, rowsOn[0].id)
+        let run = try XCTUnwrap(rowsOn[0].delegations?.first)
+        XCTAssertEqual(run.title, "Fix the SSH row")
+        XCTAssertEqual(run.canStop, true)
+        _ = await runtime.receive(try command("stopDelegation", ["activityID":run.id, "context":"retired-source"]))
+        let stale = await stops.calls; XCTAssertTrue(stale.isEmpty)
+        let context = try XCTUnwrap(capture.snapshot()?.claudeRemoteSetups?.first?.context)
+        _ = await runtime.receive(try command("stopDelegation", ["activityID":run.id, "context":context]))
+        let delivered = await stops.calls
+        XCTAssertEqual(delivered, [.ssh(sourceID: ConnectionSource.sshPrefix + "alias-a", session: "owner", run: String(repeating:"a",count:64))])
+        _ = await runtime.receive(try command("configure", ["monitorSSH":false]))
+        try await wait { capture.snapshot()?.presentation.rows.allSatisfy { $0.delegations?.isEmpty != false } == true }
+        _ = await runtime.receive(try command("stopDelegation", ["activityID":run.id]))
+        let afterRemoval = await stops.calls; XCTAssertEqual(afterRemoval, delivered)
+        await runtime.stop()
+    }
+
     func testEngineSettingClosesAndReopensSSHProjectionAcrossSleepAndWake() async throws {
         let (root, ssh, environment) = try fixture(), codex = root.appendingPathComponent("codex"), capture = SSHEngineCapture()
         let id = target().id
@@ -241,7 +309,7 @@ final class WindowsSSHTests: XCTestCase {
         let services = WindowsSSHServices(ssh: ssh, userHome: root, desktopFile: root.appendingPathComponent("desktop.json"), environment: environment,
             resolve: { _, port in .init(hostname: "same.example", user: "fixture", port: port ?? 22) })
         let runtime = EngineRuntime(demo: false, dismissalStore: nil,
-            desktopServices: .init { _, _, _, _ in SSHUnusedDesktop() }, sshServices: services, output: { capture.append($0) })
+            desktopServices: .init(), sshServices: services, output: { capture.append($0) })
         func command(_ method: String, _ params: [String: Any] = [:]) throws -> Data {
             try JSONSerialization.data(withJSONObject: ["protocolVersion": 1, "id": UUID().uuidString, "method": method, "params": params])
         }
@@ -249,6 +317,25 @@ final class WindowsSSHTests: XCTestCase {
         try await wait { capture.snapshot()?.sources.contains { $0.transport == "ssh" && $0.available } == true }
         XCTAssertTrue(capture.snapshot()?.tasks.contains { $0.sessionID == self.thread } == true)
         XCTAssertFalse(String(describing: capture.snapshot()).contains("PRIVATE TASK SENTINEL"))
+        let helpers = helperPIDs(root)
+        XCTAssertFalse(helpers.isEmpty)
+        _ = await runtime.receive(try command("configure", ["sshHostsOff": [id, "wsl:ignored", 42] as [Any]]))
+        try await wait {
+            guard let snapshot = capture.snapshot(), let page = snapshot.connections else { return false }
+            return page.hosts.first?.modules.first?.state == "notMonitored" && page.sourceCount == 0 &&
+                page.sessionCount == 0 && !snapshot.tasks.contains { $0.sessionID == self.thread }
+        }
+        #if os(Windows)
+        // Hiding the rows is not enough: the Codex monitor must close the host's helper.
+        try await wait { helpers.allSatisfy { !self.running($0) } }
+        #endif
+        let attemptsWhileOff = helperPIDs(root).count
+        _ = await runtime.receive(try command("refreshTaskSources"))
+        XCTAssertFalse(capture.snapshot()?.sources.contains { $0.transport == "ssh" } == true)
+        XCTAssertEqual(helperPIDs(root).count, attemptsWhileOff, "A host turned off is not connected again")
+        _ = await runtime.receive(try command("configure", ["sshHostsOff": [] as [String]]))
+        try await wait { capture.snapshot()?.tasks.contains { $0.sessionID == self.thread } == true }
+        XCTAssertGreaterThan(helperPIDs(root).count, attemptsWhileOff, "Turning the host back on connects it again")
         _ = await runtime.receive(try command("configure", ["monitorSSH": false]))
         XCTAssertFalse(capture.snapshot()?.sources.contains { $0.transport == "ssh" } == true)
         XCTAssertFalse(capture.snapshot()?.tasks.contains { $0.sessionID == thread } == true, "Disabled SSH callbacks cannot restore remote tasks")
@@ -272,7 +359,7 @@ final class WindowsSSHTests: XCTestCase {
         let services = WindowsSSHServices(ssh: ssh, userHome: root, desktopFile: root.appendingPathComponent("desktop.json"), environment: environment,
             resolve: { _, port in .init(hostname: "same.example", user: "fixture", port: port ?? 22) })
         let runtime = EngineRuntime(demo: false, dismissalStore: nil,
-            desktopServices: .init { _, _, _, _ in SSHUnusedDesktop() }, sshServices: services, output: { capture.append($0) })
+            desktopServices: .init(), sshServices: services, output: { capture.append($0) })
         func command(_ method: String, _ params: [String: Any] = [:]) throws -> Data {
             try JSONSerialization.data(withJSONObject: ["protocolVersion": 1, "id": UUID().uuidString, "method": method, "params": params])
         }
@@ -280,12 +367,21 @@ final class WindowsSSHTests: XCTestCase {
             ((try? String(contentsOf: root.appendingPathComponent("calls.jsonl"), encoding: .utf8)) ?? "")
                 .split(separator: "\n").filter { !$0.contains("\"lookup\":true") }.count
         }
-        _ = await runtime.receive(try command("initialize", ["enabledProviders": ["codex"], "codexHome": WindowsCodexExecutableDiscovery.path(codex)]))
-        try await wait { attempts() >= 1 }
+        let sourceID = "codex:" + id
+        _ = await runtime.receive(try command("initialize", ["enabledProviders": ["codex"], "codexHome": WindowsCodexExecutableDiscovery.path(codex),
+            "reminderSettings": ["warnings": ["ssh"], "lowLine": NSNull(), "spikeLine": NSNull()]]))
+        // The fixture records its call before it reads the disconnect marker. Wait
+        // for the engine to publish the failed host after its helper has exited.
+        try await wait {
+            guard attempts() >= 1, let snapshot = capture.snapshot() else { return false }
+            return snapshot.compactWarnings?.contains { $0.kind == .ssh } == true
+                && !snapshot.sources.contains { $0.id == sourceID }
+        }
+        let failedAttempts = attempts()
         try FileManager.default.removeItem(at: disconnect)
         _ = await runtime.receive(try command("reconnectSSH"))
-        try await wait { capture.snapshot()?.sources.contains { $0.transport == "ssh" && $0.available } == true }
-        XCTAssertGreaterThanOrEqual(attempts(), 2)
+        try await wait { capture.snapshot()?.sources.contains { $0.id == sourceID && $0.available } == true }
+        XCTAssertGreaterThan(attempts(), failedAttempts, "The network change starts a fresh SSH helper during backoff")
         await runtime.stop()
     }
 }

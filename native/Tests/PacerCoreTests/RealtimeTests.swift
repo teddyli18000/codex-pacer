@@ -268,6 +268,34 @@ final class InteractionTests: XCTestCase {
 }
 
 final class RuntimeStateTests: XCTestCase {
+    func testParsedFallbackAndPerformanceMatchSerializedLogReplay() throws {
+        let thread = "019a0000-0000-7000-8000-000000000001"
+        var state = RuntimeEventState(sourceID: "fixture", sourceName: "Fixture")
+        var original = SessionActivity(id: "fixture:" + thread, sourceHost: "Fixture", sourceHostID: "fixture", phaseAwareRate: true).canonicalized()
+        let start = Date()
+        func log(_ offset: Double, _ type: String, _ payload: [String: Any]) -> [String: Any] {
+            ["type": type, "timestamp": ISO8601DateFormatter().string(from: start.addingTimeInterval(offset)), "payload": payload]
+        }
+        let records = [
+            log(0, "event_msg", ["type": "task_started", "turn_id": "turn"]),
+            log(1, "event_msg", ["type": "token_count", "info": ["model_context_window": 200000.0, "last_token_usage": ["total_tokens": 55.0]]]),
+            log(2, "response_item", ["type": "message", "role": "assistant"]),
+            log(3, "token_usage_record", ["thread_id": thread, "turn_id": "turn", "response_id": "r", "usage": ["output_tokens": 42]]),
+            log(4, "event_msg", ["type": "task_complete", "turn_id": "turn"])
+        ]
+        for (i, record) in records.enumerated() {
+            original.consume(try JSONSerialization.data(withJSONObject: record))
+            let row: [String: Any] = ["threadId": thread, "id": thread, "records": [record], "reset": i == 0]
+            state.consume(["kind": "fallbackChunk", "snapshotId": "s", "part": 0, "final": true, "sessions": [row]])
+            XCTAssertEqual(state.activities, [original])
+            state.consume(["kind": "performance", "sessions": [row]])
+            XCTAssertEqual(state.performanceUpdates, [SessionPerformanceUpdate(original)].compactMap { $0 })
+            state.releasePublishedState()
+            XCTAssertTrue(state.performanceUpdates.isEmpty)
+        }
+        XCTAssertEqual(original.responsePerformance?.outputTokens, 42)
+    }
+
     private func running(_ id: String, rate: Int, model: String = "gpt-test") -> SessionActivity {
         var activity = SessionActivity(id: id)
         activity.consume(log("task_started", at: epoch, payload: ["turn_id": id]))
@@ -361,6 +389,7 @@ final class RuntimeStateTests: XCTestCase {
         let tail = log("token_count", at: epoch.addingTimeInterval(2), payload: [:])
         try ([meta, start, filler, tail].reduce(Data()) { $0 + $1 + Data([10]) }).write(to: file)
         let reader = LocalActivityReader()
+        try CodexHookFixture.announceAll(home: home, at: epoch.addingTimeInterval(6))
         let initial = await reader.read(home: home, now: epoch.addingTimeInterval(6))
         XCTAssertEqual(initial.activities.first?.phase, .running)
         XCTAssertEqual(initial.activities.first?.turnID, "current")
@@ -371,6 +400,7 @@ final class RuntimeStateTests: XCTestCase {
         let large = log("function_call_output", at: epoch.addingTimeInterval(4), payload: ["call_id": "huge", "output": String(repeating: "y", count: 200000)], type: "response_item")
         let oldEnd = log("task_complete", at: epoch.addingTimeInterval(5), payload: ["turn_id": "current"])
         try handle.write(contentsOf: [newStart, large, oldEnd].reduce(Data()) { $0 + $1 + Data([10]) }); try handle.close()
+        try CodexHookFixture.announceAll(home: home, at: epoch.addingTimeInterval(6))
         let caughtUp = await reader.read(home: home, now: epoch.addingTimeInterval(6))
         XCTAssertEqual(caughtUp.activities.first?.phase, .running)
         XCTAssertEqual(caughtUp.activities.first?.turnID, "next")
@@ -390,6 +420,7 @@ final class RuntimeStateTests: XCTestCase {
             let meta = log("meta", at: epoch, payload: ["thread_source": "guardian_review", "source": ["subagent": ["other": "guardian"]]], type: "session_meta")
             try (meta + Data([10]) + log("task_started", at: epoch, payload: ["turn_id": "review"]) + Data([10])).write(to: file)
         }
+        try CodexHookFixture.announceAll(home: home, at: epoch.addingTimeInterval(6))
         let result = await LocalActivityReader().read(home: home, now: epoch.addingTimeInterval(6))
         XCTAssertEqual(result.activities.count, 1)
         XCTAssertEqual(result.activities.first?.id, "user.jsonl")

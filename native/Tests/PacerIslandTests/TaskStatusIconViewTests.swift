@@ -349,6 +349,187 @@ final class TaskStatusIconViewTests: XCTestCase {
         XCTAssertTrue(still.animationKeys.isEmpty, "Without motion the glyph keeps all its parts lit and the comet stands still")
     }
 
+    private func layer(named name: String, in root: CALayer?) -> CALayer? {
+        guard let root else { return nil }
+        if root.name == name { return root }
+        return root.sublayers?.lazy.compactMap { self.layer(named: name, in: $0) }.first
+    }
+
+    func testOrbSurfaceEnclosesTheMeasuredAreaAndOnlyMovesForChanges() throws {
+        let view = shown()
+        var value = input(UUID().uuidString, .reported, .working, 0.35)
+        value.face = .working(.thinking)
+        view.update(value)
+        XCTAssertNil(layer(named: "contextLevel", in: view.layer))
+        for fraction in [0, 0.05, 0.25, 0.5, 0.81, 0.989, 0.99, 1] {
+            value.contextFraction = fraction
+            view.update(value)
+            let fill = try XCTUnwrap(layer(named: "contextLevel", in: view.layer) as? CAGradientLayer)
+            let stops = try XCTUnwrap(fill.locations?.map(\.doubleValue))
+            let orb = try XCTUnwrap(fill.superlayer), diameter = orb.bounds.width
+            let height = stops[1] * fill.bounds.height
+            let x = 1 - 2 * height / diameter
+            XCTAssertEqual((acos(x) - x * sqrt(1 - x * x)) / .pi, fraction, accuracy: 0.00001)
+            XCTAssertEqual((stops[3] - stops[1]) * fill.bounds.height, (fraction > 0 && fraction < 0.99) ? 0.7 : 0, accuracy: 0.00001)
+            XCTAssertEqual(fill.superlayer?.cornerRadius, diameter / 2)
+            XCTAssertEqual(fill.superlayer?.masksToBounds, true)
+            XCTAssertEqual(fill.startPoint.y, fill.anchorPoint.y)
+            XCTAssertEqual(fill.startPoint.y, orb.contentsAreFlipped() ? 1 : 0)
+            if fraction > 0 {
+                let move = try XCTUnwrap(fill.animation(forKey: "level"))
+                XCTAssertEqual(move.duration, 0.5); XCTAssertEqual(move.repeatCount, 0)
+            }
+            XCTAssertNil(fill.animation(forKey: "press"))
+        }
+        value.contextFraction = nil
+        view.update(value)
+        XCTAssertNil(layer(named: "contextLevel", in: view.layer))
+        for symbol in [TaskSymbol.approval, .input] {
+            value.face = .solid(symbol, read: false); value.contextFraction = 0.7
+            value.compactingSince = Date()
+            view.update(value)
+            XCTAssertTrue(view.showsDisc)
+            XCTAssertNil(layer(named: "contextLevel", in: view.layer))
+            XCTAssertNil(layer(named: "compress", in: view.layer))
+        }
+    }
+
+    func testEndedDiscsKeepTheRingArrivalThenShowBothTones() throws {
+        let view = shown()
+        var value = input(UUID().uuidString, .reported, .working, 0.4)
+        value.face = .working(.tool); value.contextFraction = 0.5
+        view.update(value)
+        for read in [false, true] {
+            value.face = .solid(.completed, read: read); value.mode = .done; value.fraction = 1
+            view.update(value)
+            let level = try XCTUnwrap(layer(named: "contextLevel", in: view.layer) as? CAGradientLayer)
+            let disc = try XCTUnwrap(level.superlayer)
+            let paint = try XCTUnwrap(disc.sublayers?.first { $0.mask != nil })
+            let clip = try XCTUnwrap(paint.mask as? CAGradientLayer)
+            XCTAssertEqual((level.colors as? [CGColor])?.last?.alpha ?? -1, read ? 0.08 : 0.42, accuracy: 0.001)
+            let bottom = try XCTUnwrap(paint.sublayers?.first as? CAGradientLayer)
+            XCTAssertEqual((bottom.colors as? [CGColor])?.last?.alpha ?? -1, read ? 0.21 : 1, accuracy: 0.001)
+            XCTAssertEqual((clip.colors as? [CGColor])?.map(\.alpha), [1, 1, 0, 0])
+            XCTAssertEqual(clip.locations, level.locations)
+            XCTAssertEqual(clip.locations?[1].doubleValue ?? -1, 0.5, accuracy: 0.00001)
+            if !read {
+                let arrival = try XCTUnwrap(disc.mask?.animation(forKey: "fill"))
+                let reveal = try XCTUnwrap(clip.animation(forKey: "level") as? CABasicAnimation)
+                XCTAssertGreaterThanOrEqual(reveal.beginTime + 0.01, arrival.beginTime + arrival.duration)
+                XCTAssertEqual((reveal.fromValue as? [NSNumber])?[1], 1)
+            }
+        }
+    }
+
+    private func render(_ view: Ring, scale: Int) throws -> NSBitmapImageRep {
+        let size = Int(Ring.diameter) * scale
+        let context = try XCTUnwrap(CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        try XCTUnwrap(view.layer).render(in: context)
+        return NSBitmapImageRep(cgImage: try XCTUnwrap(context.makeImage()))
+    }
+
+    func testRenderedHalfFullFacesKeepTheirTopAndBottomTones() throws {
+        let view = shown(), id = UUID().uuidString
+        let scale = 4, size = Int(Ring.diameter) * scale
+        for face in [Ring.Face.working(.tool), .solid(.completed, read: false), .solid(.completed, read: true)] {
+            view.update(.init(id: id, state: nil, face: face, contextFraction: 0.5, color: ink, animates: false))
+            let bitmap = try render(view, scale: scale)
+            // Both samples are inside the circle, clear of the glyph, surface and ring.
+            let top = try XCTUnwrap(bitmap.colorAt(x: size / 2, y: 6 * scale)).alphaComponent
+            let bottom = try XCTUnwrap(bitmap.colorAt(x: size / 2, y: 22 * scale)).alphaComponent
+            switch face {
+            case .working:
+                XCTAssertEqual(top, 0.06, accuracy: 0.02); XCTAssertEqual(bottom, 0.25, accuracy: 0.04)
+            case .solid(_, let read):
+                XCTAssertEqual(top, read ? 0.08 : 0.42, accuracy: 0.02); XCTAssertEqual(bottom, read ? 0.21 : 1, accuracy: 0.02)
+            default: XCTFail("Unexpected sample face")
+            }
+        }
+    }
+
+    func testCompactionStartingFromAPendingRingUsesTheCurrentEstimate() throws {
+        for state in [TaskProgressRing.State.reported, .pending] {
+            let view = shown()
+            var value = input(UUID().uuidString, .pending)
+            value.face = .working(.thinking); value.contextFraction = 0.9
+            view.update(value)
+            XCTAssertTrue(running(view).contains("pending.spin"))
+
+            value.state = state; value.fraction = state == .reported ? 0.62 : 0
+            value.compactingSince = Date()
+            view.update(value)
+            XCTAssertEqual(view.restingFraction, value.fraction, accuracy: 0.0001)
+            XCTAssertEqual(running(view), [])
+            // At three o'clock the reported arc covers the track. At nine only the track shows.
+            let bitmap = try render(view, scale: 4)
+            let right = try XCTUnwrap(bitmap.colorAt(x: 27 * 4, y: 14 * 4)).alphaComponent
+            let left = try XCTUnwrap(bitmap.colorAt(x: 1 * 4, y: 14 * 4)).alphaComponent
+            if state == .reported {
+                XCTAssertGreaterThan(right, 0.95)
+                XCTAssertEqual(left, 20.0 / 255, accuracy: 0.02)
+            } else {
+                XCTAssertEqual(right, 0.5, accuracy: 0.02)
+                XCTAssertEqual(left, right, accuracy: 0.02)
+            }
+        }
+    }
+
+    func testCompactionHoldsTheArcAndOnlyPressesWhileMotionIsVisible() throws {
+        let view = shown(), id = UUID().uuidString
+        var value = input(id, .reported, .working, 0.43)
+        value.face = .working(.thinking); value.contextFraction = 0.9
+        view.update(value)
+        let since = Date()
+        value.compactingSince = since
+        view.update(value)
+        let glyph = try XCTUnwrap(layer(named: "compress", in: view.layer))
+        let parts = try XCTUnwrap(glyph.sublayers as? [CAShapeLayer])
+        XCTAssertEqual(parts.count, 3)
+        XCTAssertEqual(parts[0].path?.boundingBox.width ?? 0, 9.2, accuracy: 0.05)
+        XCTAssertNil(parts[0].animation(forKey: "press"))
+        XCTAssertEqual(glyph.animation(forKey: "swap")?.duration, 0.3)
+        let fill = try XCTUnwrap(layer(named: "contextLevel", in: view.layer))
+        for animation in [parts[1].animation(forKey: "press"), parts[2].animation(forKey: "press"),
+                          fill.animation(forKey: "press"), fill.animation(forKey: "density")] {
+            let press = try XCTUnwrap(animation)
+            XCTAssertTrue(press.autoreverses); XCTAssertEqual(press.duration * 2, 2.4)
+            XCTAssertEqual(press.preferredFrameRateRange.maximum, 30)
+        }
+        value.fraction = 0.7
+        view.update(value)
+        XCTAssertEqual(view.restingFraction, 0.43)
+        XCTAssertEqual(running(view), [], "Ring light and ordinary glyph rhythms stop")
+        shows = false
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: view.window)
+        XCTAssertTrue(view.animationKeys.isEmpty)
+        XCTAssertNotNil(layer(named: "compress", in: view.layer))
+        shows = true
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: view.window)
+        XCTAssertTrue(view.animationKeys.contains("water.press"))
+        view.update(.init(id: id, state: .reported, fraction: 0.7, face: .working(.thinking), contextFraction: 0.9,
+                          compactingSince: since, color: ink, animates: false))
+        XCTAssertTrue(view.animationKeys.isEmpty)
+        XCTAssertNotNil(layer(named: "compress", in: view.layer))
+        view.update(value)
+        value.contextFraction = 0.25; value.compactingSince = nil
+        view.update(value)
+        XCTAssertEqual(fill.animation(forKey: "level")?.duration, 0.9)
+        XCTAssertNil(fill.animation(forKey: "press"))
+        XCTAssertTrue(view.animationKeys.contains("flow.travel"))
+        value.compactingSince = since
+        view.update(value)
+        value.compactingSince = nil; value.contextFraction = nil
+        view.update(value)
+        XCTAssertFalse(view.showsContextLevel, "An end marker can precede the replacement reading")
+        value.contextFraction = 0.12
+        view.update(value)
+        XCTAssertEqual(layer(named: "contextLevel", in: view.layer)?.animation(forKey: "level")?.duration, 0.9)
+        view.removeFromSuperview()
+        XCTAssertTrue(view.animationKeys.isEmpty)
+    }
+
     func testWorkingGlyphsAreDrawnInsideTheirBox() {
         XCTAssertEqual(TaskGlyphArt.svg("M7.6 10.1l2.6 1.9-2.6 1.9").boundingBoxOfPath.integral, CGRect(x: 7, y: 10, width: 4, height: 4))
         let cloud = TaskGlyphArt.svg("M7.6 18.2h9a4 4 0 0 0 .5-7.97 5.4 5.4 0 0 0-10.3 1.2A3.4 3.4 0 0 0 7.6 18.2z").boundingBoxOfPath
@@ -424,5 +605,72 @@ final class TaskStatusIconViewTests: XCTestCase {
         XCTAssertEqual(orbit.estimateAnimationKeys, ["orbit.orbit"], "Without an estimate the comet returns")
         XCTAssertFalse(orbit.showsEstimate)
         window.close()
+    }
+
+    /// Codex for Claude runs show as Codex's light travelling the stretch of
+    /// the ring an estimate has not reached, in every ring that shows estimates.
+    func testCodexForClaudeRunsTravelTheFreeStretch() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 40, height: 40), styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let orbit = ActivityOrbitView(frame: NSRect(x: 10, y: 10, width: 20, height: 20))
+        window.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 40, height: 40))
+        window.contentView?.addSubview(orbit)
+        orbit.layoutSubtreeIfNeeded()
+        let claude = [ActivityOrbit.Segment(color: .systemOrange, weight: 1)], gap = HelperFlow.gap
+        orbit.update(segments: claude, progress: .init(fraction: 0.62, longStep: false, stale: false), animates: true)
+        XCTAssertNil(orbit.helperStretch, "No run, no light")
+        orbit.update(segments: claude, progress: .init(fraction: 0.62, longStep: false, stale: false), helpers: 1, animates: true)
+        let free = try XCTUnwrap(orbit.helperStretch)
+        XCTAssertEqual(free.lowerBound, 0.62 + gap, accuracy: 0.0001, "The light keeps clear of the arc's head")
+        XCTAssertEqual(free.upperBound, 1 - gap, accuracy: 0.0001, "and of the top, where the arc starts")
+        XCTAssertTrue(orbit.helperTravels)
+        XCTAssertEqual(orbit.estimateAnimationKeys, ["flow.travel"], "Claude's light keeps running along its arc")
+        orbit.update(segments: claude, progress: .init(fraction: 0.62, longStep: true, stale: false), helpers: 1, animates: true)
+        XCTAssertEqual(try XCTUnwrap(orbit.helperStretch).lowerBound, 0.62 + TaskStatusIconNSView.stepLengths[0] + gap, accuracy: 0.0001,
+                       "and of a long step's breath")
+        XCTAssertTrue(orbit.helperTravels, "Codex keeps working while Claude's step is long")
+        orbit.update(segments: claude, progress: .init(fraction: 0.95, longStep: false, stale: false), helpers: 1, animates: true)
+        XCTAssertNil(orbit.helperStretch, "Too little ring left to show")
+        XCTAssertFalse(orbit.helperTravels)
+        orbit.update(segments: claude, progress: .init(fraction: 0.3, longStep: false, stale: false), helpers: 2, animates: false)
+        XCTAssertTrue(orbit.helperTinted, "Without motion the stretch keeps a still tint")
+        XCTAssertFalse(orbit.helperTravels)
+        orbit.update(segments: claude, progress: nil, helpers: 0, animates: true)
+        XCTAssertNil(orbit.helperStretch, "Without an estimate the runs join the comets instead")
+        window.close()
+
+        // A light shows only inside its stretch: it enters at the start, leaves past the end, then rests unseen.
+        for downward in [false, true] {
+            let light = ArcLight(color: .white, peak: 1)
+            light.place(frame: CGRect(x: 0, y: 0, width: 20, height: 20), path: CGPath(ellipseIn: CGRect(x: 1, y: 1, width: 18, height: 18), transform: nil),
+                        lineWidth: 2, downward: downward)
+            light.refresh((0.5, 0.9), live: true, now: 0)
+            XCTAssertTrue(light.travels)
+            let frames = try XCTUnwrap(light.windowKeyframes)
+            XCTAssertEqual(frames.starts.first, 0.5); XCTAssertEqual(frames.ends.first, 0.5)
+            XCTAssertEqual(frames.starts.last, 0.9); XCTAssertEqual(frames.ends.last, 0.9)
+            XCTAssertTrue((frames.starts + frames.ends).allSatisfy { (0.5...0.9).contains($0) }, "It never leaves the stretch")
+            XCTAssertTrue(zip(frames.starts, frames.ends).allSatisfy { $0 <= $1 })
+            light.refresh(nil, live: true)
+            XCTAssertFalse(light.travels)
+        }
+
+        // Segments: the light travels the free stretch of the task the runs work for.
+        let segmentsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 40, height: 40), styleMask: .borderless, backing: .buffered, defer: true)
+        segmentsWindow.isReleasedWhenClosed = false
+        let ring = TaskSegmentsView(frame: NSRect(x: 10, y: 10, width: 20, height: 20))
+        segmentsWindow.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 40, height: 40))
+        segmentsWindow.contentView?.addSubview(ring)
+        typealias Segment = TaskSegmentsView.Segment
+        ring.update(segments: [Segment(color: .systemOrange, fraction: 0.4, stale: false, helpers: 1),
+            Segment(color: .systemTeal, fraction: 0.5, stale: false)], scale: 1, animates: true)
+        XCTAssertNotNil(ring.helperStretches[0]); XCTAssertNil(ring.helperStretches[1])
+        XCTAssertGreaterThan(try XCTUnwrap(ring.helperStretches[0]).lowerBound, 0.4)
+        XCTAssertTrue(ring.helpersTravel)
+        ring.update(segments: [Segment(color: .systemOrange, fraction: 0.4, stale: false), Segment(color: .systemTeal, fraction: 0.5, stale: false)],
+            scale: 1, animates: true)
+        XCTAssertEqual(ring.helperStretches.compactMap { $0 }.count, 0)
+        XCTAssertFalse(ring.helpersTravel, "The runs ended")
+        segmentsWindow.close()
     }
 }

@@ -37,11 +37,32 @@ final class EngineQuotaHistoryTests: XCTestCase {
         let rebound = state.presentation(provider: .codex, snapshot: nil, weekly: reading(nil, now), error: nil, refreshing: false, now: now)
         XCTAssertNil(rebound.account); XCTAssertNil(rebound.chart)
     }
+    func testGroupWeeksPublishesExpiredUsageAtResetForOnlyThatGroup() throws {
+        var history = EngineQuotaHistory()
+        let snapshot = try XCTUnwrap(DemoScenario.antigravityQuota(at: now).snapshot)
+        let reset = try XCTUnwrap(snapshot.buckets.first?.windows.first { $0.durationMinutes == 10080 }?.resetsAt)
+        func usage(_ date: Date) -> [String] {
+            history.groupWeeks(provider: .antigravity, snapshot: snapshot, at: date).map(\.remaining)
+        }
+        let undated = L10n.text("harness.weekly_remaining", 100)
+        XCTAssertEqual(usage(reset.addingTimeInterval(-1)), [L10n.text("harness.weekly_remaining", 66), undated])
+        XCTAssertEqual(usage(reset), [L10n.text("quota.expired"), undated])
+    }
+
     func testDemoRuntimePublishesNativeHistoryWithoutPrivateIdentity() async throws {
         let capture = HistoryCapture(), now = now
         let runtime = EngineRuntime(demo: true, now: { now }, output: { capture.append($0) })
-        _ = await runtime.receive(Data(#"{"protocolVersion":1,"id":"start","method":"initialize","params":{"enabledProviders":["codex"]}}"#.utf8))
-        let value = try XCTUnwrap(capture.last()), history = try XCTUnwrap(value.quotaDashboard?.providers.first?.history)
+        _ = await runtime.receive(Data(#"{"protocolVersion":1,"id":"start","method":"initialize","params":{"enabledProviders":["codex","claude"]}}"#.utf8))
+        let value = try XCTUnwrap(capture.last())
+        let history = try XCTUnwrap(value.quotaDashboard?.providers.first { $0.provider == .codex }?.history)
+        for provider in [AgentProvider.codex, .claude] {
+            let source = try XCTUnwrap(value.compactContext?.sources.first { $0.provider == provider })
+            let known = try XCTUnwrap(source.knownWindows)
+            XCTAssertEqual(Set(known.map(\.bucket)), [provider.rawValue])
+            XCTAssertEqual(Set(known.map(\.measure)), provider == .codex ? ["7d"] : ["5h", "7d"])
+            XCTAssertNil(source.snapshot?.accountScope)
+            XCTAssertNil(source.selectedBucketID)
+        }
         XCTAssertGreaterThan(try XCTUnwrap(history.chart?.points.count), 20)
         XCTAssertEqual(history.account?.balanceText.replacingOccurrences(of: ",", with: ""), "12500")
         let text = String(decoding: try JSONEncoder().encode(history), as: UTF8.self)

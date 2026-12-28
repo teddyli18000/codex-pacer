@@ -11,7 +11,7 @@ private let showExistingIsland = Notification.Name("com.codexpacer.island.showEx
 enum PacerMain {
     @MainActor static func main() {
         let arguments = CommandLine.arguments
-        if TaskProgressReporter.serveLocalHarnessIfRequested(arguments: arguments, read: {
+        if TaskProgressReporter.serveLocalHarnessIfRequested(arguments: arguments, flagEnabled: MacProgressPluginStorage.flagEnabled, read: {
             var buffer = [UInt8](repeating: 0, count: 4096)
             let count = Darwin.read(STDIN_FILENO, &buffer, buffer.count)
             return count > 0 ? Data(buffer.prefix(count)) : nil
@@ -68,12 +68,21 @@ enum PacerMain {
             Task.detached { await diagnose(); exit(0) }
             dispatchMain()
         }
+        let defaults = UserDefaults.standard
+        let appData = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CodexPacerIsland", isDirectory: true)
+        let domain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+        let saved = defaults.persistentDomain(forName: domain) ?? [:]
+        let preview = defaults.persistentDomain(forName: ClaudeCloudProjectsPreference.previewDomain) ?? [:]
+        let hasPriorData = ClaudeCloudProjectsPreference.hasPriorData(appData: appData)
+        let cloudProjectsDefault = ClaudeCloudProjectsPreference.initialValue(
+            releaseDefaults: defaults.persistentDomain(forName: ClaudeCloudProjectsPreference.releaseDomain) ?? [:],
+            previewDefaults: preview, hasPriorData: { hasPriorData })
         // AppKit owns the main run loop. An async MainActor.run closure around
         // app.run() would hold the actor job and block all refresh tasks.
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let lockURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("CodexPacerIsland/instance.lock")
+        let lockURL = appData.appendingPathComponent("instance.lock")
         let instance: IslandInstanceLock
         do { instance = try IslandInstanceLock(at: lockURL) }
         catch {
@@ -87,6 +96,11 @@ enum PacerMain {
             DistributedNotificationCenter.default().postNotificationName(showExistingIsland,
                 object: nil, userInfo: nil, deliverImmediately: true)
             return
+        }
+        PreferencesMigration.prepareMacLaunch(defaults: defaults, saved: saved, preview: preview, hasPriorData: hasPriorData)
+        let key = IslandModel.showsClaudeCloudProjectsKey
+        if let cloudProjectsDefault, defaults.persistentDomain(forName: domain)?[key] == nil {
+            defaults.set(cloudProjectsDefault, forKey: key)
         }
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -122,8 +136,9 @@ enum PacerMain {
         }
         let monitor = ClaudeActivityMonitor()
         let codexHome = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex")
-        let targets = args.contains("--desktop-only") ? [] : await RemoteActivityTarget.claudeConfigured(codexHome: codexHome, claudeHome: home)
-        await monitor.start(home: home, remoteTargets: targets) { values, statuses, requests, performance in
+        let targets = args.contains("--desktop-only") || !monitorSSH ? [] : await ClaudeSSHDiscovery.shared.discovered(
+            codexHome: codexHome, claudeHome: home, userHome: FileManager.default.homeDirectoryForCurrentUser)
+        await monitor.start(home: home, remoteTargets: SSHHostMonitoring(defaults: .standard).monitored(targets)) { values, statuses, requests, performance in
             let groups = ActivityTaskGroup.make(values), now = Date()
             let summary: [String: Any] = ["connectedSources": statuses.values.filter(\.connected).count,
                 "runningTasks": groups.filter(\.isRunning).count, "waitingTasks": groups.filter(\.isWaiting).count,
@@ -135,7 +150,7 @@ enum PacerMain {
                 // Per source in key order, labelled by kind only so host aliases stay out of the output.
                 "sources": statuses.keys.sorted().map { key -> [String: Any] in
                     let status = statuses[key]!, own = values.filter { ($0.sourceHostID ?? "local") == key }
-                    return ["kind": key == "local" ? "local" : key.hasPrefix("remote-ssh-discovered:") ? "ssh" : "other",
+                    return ["kind": key == "local" ? "local" : ConnectionSource.isSSHSourceID(key) ? "ssh" : "other",
                         "connected": status.connected, "claudeHome": status.sourceAvailable.map { $0 ? 1 : 0 } ?? -1,
                         "exactSpans": status.exactRequestSpans ? 1 : 0,
                         "running": own.filter { [.running, .waitingForInput].contains($0.phase) }.count,
@@ -158,21 +173,9 @@ enum PacerMain {
             print("A valid --thread-id is required."); return
         }
         let home = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex")
-        let hostIndex = args.firstIndex(of: "--host-id")
-        let host = hostIndex.flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? "local"
-        guard host == "local" || host.range(of: #"^remote-control:[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil else {
-            print("A valid local or Remote Control --host-id is required."); return
-        }
-        let monitor = RealtimeActivityMonitor()
-        await monitor.start(home: home, includeSSH: false, useSSHFallback: false) { _, _, _ in }
-        try? await Task.sleep(nanoseconds: 5_000_000_000)
-        let streamed = await monitor.activities()
-        var evidence: [String: SessionActivity.SubagentEvidence] = [:]
-        for value in streamed where value.sourceHostID == nil { evidence.merge(value.subagentStates) { old, new in old.observedAt > new.observedAt ? old : new } }
-        let reader = LocalActivityReader()
-        let logged = await reader.read(home: home, phaseAwareRate: true, includeCoveredMetrics: true, subagentStates: evidence)
-        let merged = ActivitySourceMerger.merge(logged: logged.activities, streamed: streamed)
-        let group = ActivityTaskGroup.make(merged).first { $0.primary.threadID == thread && ($0.primary.sourceHostID ?? "local") == host }
+        let reader = LocalActivityReader(fileMetadata: MacFileSystem.codexMetadata, writerProbe: MacRolloutWriters.probe)
+        let logged = await reader.read(home: home, phaseAwareRate: true)
+        let group = ActivityTaskGroup.make(logged.activities).first { $0.primary.threadID == thread && $0.primary.sourceHostID == nil }
         let now = Date()
         let summary: [String: Any] = ["observed": group != nil,
             "liveParentObserved": group?.primary.hasLiveEvidence ?? false,
@@ -182,8 +185,9 @@ enum PacerMain {
             "estimated": group?.rateIsEstimated(at: now) ?? true]
         if let bytes = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),
            let text = String(data: bytes, encoding: .utf8) { print(text) }
-        await monitor.shutdown()
     }
+
+    private static var monitorSSH: Bool { UserDefaults.standard.object(forKey: "monitorSSH") as? Bool ?? true }
 
     private static func diagnoseEvents() async {
         let home = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex")
@@ -191,8 +195,13 @@ enum PacerMain {
         let args = CommandLine.arguments
         let index = args.firstIndex(of: "--observe-seconds")
         let seconds = index.flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }.map { min(60, max(5, $0)) } ?? 20
-        print("Local event endpoint available: \(RealtimeActivityMonitor.localEndpointAvailable(home: home))")
-        await monitor.start(home: home, useSSHFallback: !args.contains("--desktop-only")) { _, _, _ in }
+        // Local Codex reaches Pacer only through its hooks; only the spool's age is printed.
+        let reader = LocalActivityReader(fileMetadata: MacFileSystem.codexMetadata, writerProbe: MacRolloutWriters.probe)
+        let local = await reader.read(home: home)
+        let lastRow = await reader.lastHookRow
+        print("Codex hook spool: \(lastRow.map { "last event \(Int(Date().timeIntervalSince($0)))s ago" } ?? "no events")")
+        print("Local Codex tasks followed: \(local.activities.count)")
+        await monitor.start(home: home, includeSSH: monitorSSH, sshMonitoring: SSHHostMonitoring(defaults: .standard)) { _ in }
         try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
         let statuses = await monitor.statuses()
         for (source, status) in statuses.sorted(by: { $0.key < $1.key }) {
@@ -227,13 +236,13 @@ enum PacerMain {
             print("Reset expiry details complete: \(snapshot.resetCredits?.hasCompleteDetails == true)")
             print("Credit balance available: \(snapshot.credits?.amount != nil || snapshot.credits?.unlimited == true)")
             print("Legacy rate-limit request used: \(await client.usesLegacyRateLimitRequest())")
-            let local = await LocalActivityReader().read(home: home)
+            let local = await LocalActivityReader(fileMetadata: MacFileSystem.codexMetadata, writerProbe: MacRolloutWriters.probe).read(home: home)
             let overview = ActivityOverview(activities: local.activities, at: Date())
             print("User task states: \(overview.running.count) running, \(overview.waiting.count) waiting")
             print("Internal review tasks included: \(overview.activities.filter(\.isInternalReview).count)")
             print("Fresh aggregate output rate available: \(overview.tokensPerSecond != nil)")
             let remote = RealtimeActivityMonitor()
-            await remote.start(home: home) { _, _, _ in }
+            await remote.start(home: home, includeSSH: monitorSSH, sshMonitoring: SSHHostMonitoring(defaults: .standard)) { _ in }
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             let remoteActivities = await remote.activities()
             let combined = ActivityOverview(activities: local.activities + remoteActivities, at: Date())
@@ -265,20 +274,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var reopenObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        PreferencesMigration.migrate(to: .standard, from:
-            UserDefaults.standard.persistentDomain(forName: "com.codexpacer.island.preview") ?? [:])
-        UserDefaults.standard.register(defaults: ["completedRetentionMinutes": 30, "systemNotifications": false,
-            "compactMetric": "remaining", "quotaWindowID": QuotaWindowSelection.weekly.rawValue])
+        UserDefaults.standard.register(defaults: ["completedRetentionMinutes": 30, "systemNotifications": false])
         AppTheme(defaults: .standard).apply()
-        model = IslandModel(demo: CommandLine.arguments.contains("--demo"), initiallyExpanded: CommandLine.arguments.contains("--expanded"))
+        var demoArguments = CommandLine.arguments
+        let guideDemo = demoArguments.contains("--demo-antigravity-guide")
+        if guideDemo { demoArguments.append("--demo-antigravity") }
+        model = IslandModel(demo: demoArguments.contains("--demo") || demoArguments.contains("--demo-antigravity"),
+                            initiallyExpanded: demoArguments.contains("--expanded"), demoArguments: demoArguments)
         model.makeClaudeCloudMonitor = { PacerMain.makeClaudeCloudMonitor() }
         updater = AppUpdater(enabled: !model.isDemo)
         panel = PanelController(model: model)
         reopenObserver = DistributedNotificationCenter.default().addObserver(forName: showExistingIsland,
             object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.panel.show() }
+                Task { @MainActor in
+                    guard let self else { return }
+                    if self.model.isMenuBar { self.showSettings() } else { self.panel.show() }
+                }
             }
-        model.onSettings = { [weak self] in self?.showSettings() }
+        model.onSettings = { [weak self] in self?.showSettingsPane($0) }
         model.onQuit = { [weak self] in self?.quit() }
         model.onRelaunch = { [weak self] in self?.relaunchForLanguage() }
         model.onClaudeLogin = { [weak self] in
@@ -315,9 +328,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         applicationMenu.addItem(updateItem)
         if model.isDemo {
             for stage in DemoTaskStage.allCases {
-                let item = NSMenuItem(title: L10n.text("demo.menu", stage.label), action: #selector(demoStageChanged(_:)), keyEquivalent: String(stage.rawValue + 1))
+                let shortcut = guideDemo && stage == .compacting ? "6" : String(stage.rawValue + 1)
+                let item = NSMenuItem(title: L10n.text("demo.menu", stage.label), action: #selector(demoStageChanged(_:)), keyEquivalent: shortcut)
                 item.tag = stage.rawValue; item.target = self; applicationMenu.addItem(item)
             }
+        }
+        if guideDemo {
+            let item = NSMenuItem(title: L10n.text("demo.menu", L10n.text("demo.antigravity_missed_tool")),
+                                  action: #selector(demoMissedProgressTool), keyEquivalent: "5")
+            item.target = self; applicationMenu.addItem(item)
         }
         applicationMenu.addItem(.separator())
         let quitItem = NSMenuItem(title: L10n.text("common.quit"), action: #selector(quit), keyEquivalent: "q")
@@ -348,7 +367,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.showWelcome() }
         } else if let version = Self.version {
             // Within a line, each update's highlights once; --whats-new forces them.
-            let pending = WhatsNew.pending(current: version)
+            // A note for a module that is off stays quiet; the version updates all the same.
+            let pending = WhatsNew.pending(current: version, enabledModules: Set(model.enabledProviders))
             if CommandLine.arguments.contains("--whats-new") || (!quiet && !pending.isEmpty) {
                 let releases = pending.isEmpty ? Array(WhatsNew.releases.prefix(1)) : pending
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -362,7 +382,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     /// The result shows on the Help & Updates page, so the check opens it.
     @objc private func checkForUpdates() {
-        showSettingsPane(.about)
+        showSettingsPane(.page(.about))
         updater.checkForUpdates()
     }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -384,6 +404,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         perform(#selector(quit), with: nil, afterDelay: 0)
         return nil
     }
+    @objc private func demoMissedProgressTool() { model.setDemoStage(.tool, missedProgressTool: true) }
     @objc private func demoStageChanged(_ sender: NSMenuItem) {
         if let stage = DemoTaskStage(rawValue: sender.tag) { model.setDemoStage(stage) }
     }
@@ -418,7 +439,31 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
     private func openActivity(_ activity: SessionActivity) async -> ActivityOpenOutcome {
         if model.isDemo {
+            if activity.provider.opensApplicationForTasks {
+                _ = showDemoDestination(title: L10n.text("demo.app_title")) { DemoConversationView(application: activity.provider, onReturn: $0) }
+                return .openedApplication
+            }
             return showDemoDestination(title: L10n.text("demo.chat_title")) { DemoConversationView(activity: activity, onReturn: $0) }
+        }
+        if activity.provider == .antigravity, let session = activity.threadID, AntigravitySession.isCLI(session) {
+            // A CLI task opens in the terminal running agy, never in the app.
+            guard activity.sourceHostID == nil, let cliHome = model.antigravityCLIHome else {
+                if activity.sourceHostID != nil { return .failed(L10n.text("activity.antigravity_cli_remote")) }
+                return .failed(L10n.text("activity.antigravity_cli_host_missing"))
+            }
+            let current = await Task.detached(priority: .userInitiated) {
+                HostApplication.resolve(sessions: [session], provider: .antigravity, home: cliHome)[session]
+            }.value
+            guard let host = current ?? model.hostApplication(for: activity) else {
+                return .failed(L10n.text("activity.antigravity_cli_host_missing"))
+            }
+            model.close()
+            return await HostApplication.activate(host, provider: .antigravity)
+        }
+        if activity.provider.opensApplicationForTasks {
+            guard await MacLocalHarnessApplication.openApplication(provider: activity.provider) else { return .failed(L10n.text("activity.open_failed")) }
+            model.close()
+            return .openedApplication
         }
         if let destination = model.localHarnessDestination(for: activity) {
             model.close()
@@ -472,14 +517,29 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
-        let action = response.actionIdentifier
+        let action = response.actionIdentifier, identifier = response.notification.request.identifier
+        let appID = response.notification.request.content.userInfo["taskApplication"] as? String
+        let activityID = response.notification.request.content.userInfo["taskActivity"] as? String
         Task { @MainActor [weak self] in
             guard let self else { return }
+            if action == UNNotificationDefaultActionIdentifier, let provider = appID.flatMap(AgentProvider.init(rawValue:)),
+               provider.opensApplicationForTasks, self.model.isModuleEnabled(provider),
+               self.model.desktopApplications[provider] != nil {
+                // A notice about a task still on the island opens it as a row click does,
+                // which also clears an ended card; otherwise just open the app.
+                if let activityID, let activity = self.model.activities.first(where: { $0.id == activityID }), self.model.canOpen(activity) {
+                    self.model.open(activity)
+                } else {
+                    self.model.openDesktopApplication(provider)
+                }
+                return
+            }
             switch action {
             case NotificationDelivery.openHarnessAction: self.model.openDeepSeekApp()
             case NotificationDelivery.snoozeSpikeAction: self.model.snoozeDeepSeekSpike()
             case NotificationDelivery.topUpAction: NSWorkspace.shared.open(IslandModel.deepseekTopUpURL)
-            default: self.panel.show()
+            // Allowing Pacer in Codex starts on Codex's page, where its monitoring row opens Codex.
+            default: if identifier == NotificationDelivery.identifier(IslandModel.codexHooksNoticeID) { self.showSettingsPane(.page(.codex)) } else { self.panel.show() }
             }
         }
         completionHandler()
@@ -487,10 +547,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     /// Pacer's main window (Overview, History and the settings pages). It
     /// resizes and remembers its frame; the sidebar runs under the controls.
-    @objc private func showSettings() {
+    @objc private func showSettings() { showSettingsPane(nil) }
+
+    private func showSettingsPane(_ destination: SettingsDestination?) {
+        if model.isModuleEnabled(.codex) { model.syncCodexHooks(.settingsOpened) }
+        var navigation = SettingsSelection()
+        if let destination {
+            navigation.open(destination)
+            navigation.save()
+        }
         model.close()
         if settingsWindow == nil {
-            let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 660),
+            let window = SettingsWindow(contentRect: NSRect(origin: .zero, size: SettingsWindow.defaultContentSize),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered, defer: false)
             window.title = L10n.text("menu.settings_title")
@@ -509,7 +577,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             notificationPreference: notificationPreference, launchAtLogin: launchAtLogin,
             onClose: { [weak self] in self?.closeSettings() },
             onShowWelcome: { [weak self] in self?.closeSettings(); self?.showWelcome() },
-            onDockIconChange: { [weak self] _ in self?.updateDockIcon() }))
+            onDockIconChange: { [weak self] _ in self?.updateDockIcon() }, navigation: navigation))
         updateDockIcon(windowOpen: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -526,15 +594,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if policy == .accessory, open { NSApp.activate(ignoringOtherApps: true) }
     }
 
-    /// A click on the Dock icon brings the main window back.
+    /// Reopening from Finder or the Dock brings the main window back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if settingsWindow?.isVisible != true { showSettings() }
+        if model.isMenuBar || settingsWindow?.isVisible != true { showSettings() }
         return true
-    }
-
-    private func showSettingsPane(_ pane: SettingsPane) {
-        UserDefaults.standard.set(pane.rawValue, forKey: SettingsPane.defaultsKey)
-        showSettings()
     }
 
     /// The page reaches the top edge like the main window; the title stays
@@ -574,7 +637,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             window.delegate = self
             whatsNewWindow = window
         }
-        var view = WhatsNewView(version: version, releases: releases, launchAtLogin: launchAtLogin,
+        var view = WhatsNewView(version: version, releases: releases, launchAtLogin: launchAtLogin, model: model,
             onSettingsChange: { [weak self] in self?.model.applySettings(sourceChanged: false) },
             onOpenPane: { [weak self] pane in self?.closeWhatsNew(); self?.showSettingsPane(pane) },
             onDone: { [weak self] in self?.closeWhatsNew() })

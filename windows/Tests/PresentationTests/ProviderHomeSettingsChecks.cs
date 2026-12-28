@@ -25,7 +25,8 @@ internal static class ProviderHomeSettingsChecks
         var initial = new DesktopPreferences
         {
             LastSettingsPane = "overview", MonitorSSH = false,
-            ProviderModes = new() { ["codex"] = "disabled", ["claude"] = "disabled", ["deepseek"] = "disabled",
+            // Antigravity also has quota windows and starts automatic, so a machine that has it would add a quota card.
+            ProviderModes = new() { ["codex"] = "disabled", ["claude"] = "disabled", ["deepseek"] = "disabled", ["antigravity"] = "disabled",
                 ["workbuddy"] = "disabled", ["future-harness"] = "enabled" }
         };
         var session = new PreferencesSession(initial, value => engine.SendAsync("configure", value), _ => true);
@@ -47,8 +48,8 @@ internal static class ProviderHomeSettingsChecks
             Find<TextBox>(window, "settings.search").Text = "workbuddy";
             await Pump();
             var matches = window.SearchMatches();
-            Check(matches.FirstOrDefault() == "workbuddy" && matches.Skip(1).All(value => value == "workbuddy-ai"),
-                "Searching for WorkBuddy finds its service page first, and WorkBuddy AI's only after it");
+            Check(matches.FirstOrDefault() == "workbuddy" && matches.Skip(1).All(value => value is "workbuddy-ai" or "collapsedBar" or "expandedPanel"),
+                "Searching for WorkBuddy puts the service page ahead of related services and layout editors");
             Invoke(Find<Button>(window, "settings.search.result.workbuddy"));
             await PresentationWait.UntilAsync(() => ModuleSwitch() is { IsEnabled: true, IsChecked: false },
                 "The search result opens the disabled module’s settings page");
@@ -63,7 +64,7 @@ internal static class ProviderHomeSettingsChecks
             await PresentationWait.UntilAsync(() => row.IsVisible, "A module turned on shows in the Services sidebar even when it isn't found");
             Check(Descendants(row).OfType<Image>().Any(icon => icon.Source != null && ReferenceEquals(icon.Source, ProviderIcon.Source("workbuddy"))),
                 "WorkBuddy has its official icon in the Services sidebar");
-            Check(Find<TextBlock>(window, id + ".status").IsVisible
+            Check(Find<TextBlock>(window, id + ".monitoring").IsVisible
                 && !Descendants(window).OfType<Button>().Any(value => AutomationProperties.GetAutomationId(value) == id + ".accountUsage"),
                 "The enabled service has local task status and no account usage link");
             var detected = engine.LatestSnapshot?.Modules?.First(value => value.Provider == "workbuddy").Installed;
@@ -72,7 +73,8 @@ internal static class ProviderHomeSettingsChecks
             var progress = Find<CheckBox>(window, id + ".progress");
             Check(progress.IsEnabled && progress.IsChecked == true, "The progress ring is on by default, like the built-in services' rings");
             CheckProgressGuide(window, id);
-            await CheckGuideFloat(window, ui);
+            await CheckGuideFloat(window, ui, !dark);
+            await CheckCodexHooksGuideFloat(window, ui);
             Toggle(progress);
             await PresentationWait.UntilAsync(() => progress.IsEnabled && progress.IsChecked == false
                 && session.Current.DisabledHarnessProgress.SequenceEqual(["workbuddy"]), "The progress switch saves independently of the module mode");
@@ -161,9 +163,9 @@ internal static class ProviderHomeSettingsChecks
                         "An exact request span means speeds are exact, so the estimate notice hides");
                 Check(SettingsWindow.ClaudeSetupVisible("ready", managed with { ExactRequestSpans = false }), "Spans not yet seen keep the estimate notice");
                 Check(SettingsWindow.ClaudeSetupDescription(ui, "failed", setup) == ui.Text("windows.claude.setup_failed"), "A failed setup must retain its actionable error");
-                Check(Find<TextBlock>(window, "settings.claude.setup").Text == UiText.For(language == "zh-Hans").Text("windows.claude.setup_ready"),
-                    "The demo must show the localized Claude setup state");
-                Check(!Find<Button>(window, "settings.claude.retry_setup").IsEnabled,
+                Check(Find<TextBlock>(window, "settings.claude.monitoring").Text.StartsWith(UiText.For(language == "zh-Hans").Text("monitoring.on"), StringComparison.Ordinal),
+                    "The demo must show Claude's task monitoring on, in the words every module page shares");
+                Check(!Find<Button>(window, "settings.claude.monitoring.action").IsVisible,
                     "A demo must never invoke the live hook installer");
             }
             if (provider == "claude") window.CapturePreview(Path.Combine(output, "settings-" + scenario + ".png"));
@@ -209,9 +211,9 @@ internal static class ProviderHomeSettingsChecks
             Check(!Find<Button>(window, prefix + ".choose_home").IsEnabled, "A closed engine must also disable the folder picker");
             if (provider == "claude")
             {
-                Check(Find<TextBlock>(window, "settings.claude.setup").Text == UiText.For(language == "zh-Hans").Text("windows.claude.setup_failed") &&
-                    !Find<Button>(window, "settings.claude.retry_setup").IsEnabled,
-                    "Engine exit must show a setup error and disable retries without a synchronous request");
+                Check(Find<TextBlock>(window, "settings.claude.monitoring").Text == UiText.For(language == "zh-Hans").Text("windows.connection.closed") &&
+                    !Find<Button>(window, "settings.claude.monitoring.action").IsVisible,
+                    "Engine exit must say the connection closed and offer no retry that would need the engine");
             }
             Console.WriteLine("PASS provider home " + scenario + ": initialization, existing/missing/file/relative paths, normalized Unicode, duplicate/stale drafts, engine/save rollback, default restoration, module modes, navigation and closed connection");
         }
@@ -237,13 +239,12 @@ internal static class ProviderHomeSettingsChecks
     private static void Enter(Window window, TextBox field) => field.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window), Environment.TickCount, Key.Enter) { RoutedEvent = Keyboard.KeyDownEvent });
     /// The floating guide beside the app: the click to make, its picture and
     /// the next click, in the corner of Settings' screen, without taking focus.
-    private static async Task CheckGuideFloat(SettingsWindow settings, UiText ui)
+    internal static async Task CheckGuideFloat(SettingsWindow settings, UiText ui, bool light)
     {
         static HarnessProgressGuide Guide(string stage, string? title, string? next, string? picture) =>
-            new(stage, stage + " chip", "attention", [], null, null, null, true, "summary", true, "Why and how", Picture: picture, FloatTitle: title, FloatNext: next);
-        var drawn = new List<string>();
-        var area = new System.Drawing.Rectangle(100, 80, 1600, 1000);
-        var shown = new HarnessGuideFloat("workbuddy", ui, settings.Resources, kind => { drawn.Add(kind); return new DecorativeBorder { Width = 300, Height = 40 }; }, area);
+            new(stage, stage + " chip", "attention", [], null, null, null, true, "summary", true, "Why and how", FloatPicture: picture, FloatTitle: title, FloatNext: next);
+        var area = PresentationWait.FloatWorkArea(new(100, 80, 1600, 1000));
+        var shown = new HarnessGuideFloat("workbuddy", ui, settings.Resources, light, area);
         TextBlock Text(string id) => Descendants(shown).OfType<TextBlock>().First(value => AutomationProperties.GetAutomationId(value) == id);
         bool closed = false; shown.Closed += (_, _) => closed = true;
         try
@@ -255,7 +256,7 @@ internal static class ProviderHomeSettingsChecks
             Check(shown.IsVisible && shown.Topmost && !shown.IsActive && (style & 0x08000000) != 0,
                 "The guide floats above the app without taking focus");
             Check(Text("guide_float.title").Text == "Click Custom Connector" && Text("guide_float.next").Text == "Next: click Trust"
-                && drawn.SequenceEqual(["customConnector"]), "It shows the click to make, its picture and the next click");
+                && Descendants(shown).OfType<TextBlock>().Any(text => text.Text.EndsWith(ui.Text("progress_guide.trust_card.custom"), StringComparison.Ordinal)), "It shows the click to make, its picture and the next click");
             Check(Descendants(shown).OfType<TextBlock>().Any(value => value.Text == "Pacer · customConnector chip"), "Its header names Pacer and the steps left");
             var bounds = NativeBounds(handle);
             Check(Math.Abs(bounds.Right - area.Right) <= 12 && Math.Abs(bounds.Bottom - area.Bottom) <= 12 && bounds.Left >= area.Left,
@@ -263,8 +264,9 @@ internal static class ProviderHomeSettingsChecks
             shown.Present(Guide("trust", "Click Trust", "Next: start a new task", "trust"));
             await Pump();
             bounds = NativeBounds(handle);
-            Check(Text("guide_float.title").Text == "Click Trust" && drawn.SequenceEqual(["customConnector", "trust"])
-                && Math.Abs(bounds.Bottom - area.Bottom) <= 12, "The next step replaces it in place, still in the corner");
+            Check(Text("guide_float.title").Text == "Click Trust" && Descendants(shown).OfType<TextBlock>().Any(text => text.Text == ui.Text("progress_guide.trust_card.button")),
+                "The next step replaces the picture with the trust card");
+            Check(Math.Abs(bounds.Bottom - area.Bottom) <= 12, $"The resized float must stay in the corner (bottom {bounds.Bottom}, work area {area.Bottom})");
             shown.Present(Guide("firstTask", "Trusted. Start a new task.", null, null));
             await Pump();
             Check(Text("guide_float.next").Visibility == Visibility.Collapsed && !Descendants(shown).OfType<DecorativeBorder>().Any(),
@@ -275,6 +277,70 @@ internal static class ProviderHomeSettingsChecks
         }
         finally { if (!closed) shown.Close(); }
         Check(AppWindows.MainWindow([]) == null, "Without the app's processes there is no window to bring forward");
+    }
+
+    internal static async Task CheckGuideFloatExample(HarnessGuideFloat shown, UiText ui, string expectedTitle)
+    {
+        var prompt = Find<TextBlock>(shown, "progress_guide.example");
+        var button = Find<Button>(shown, "progress_guide.example.copy");
+        var title = Find<TextBlock>(shown, "guide_float.title");
+        var next = Find<TextBlock>(shown, "guide_float.next");
+        string expected = ui.Text("progress_guide.plugin.example");
+        Check(title.IsVisible && title.Text == expectedTitle && prompt.IsVisible && button.IsVisible && prompt.Text == expected
+            && AutomationProperties.GetName(button) == ui.Text("progress_guide.action.copy")
+            && prompt.TranslatePoint(new Point(), title).Y >= title.ActualHeight
+            && (!next.IsVisible || string.IsNullOrEmpty(next.Text))
+            && !Descendants(shown).Any(value => AutomationProperties.GetAutomationId(value) == "progress_approval.picture"),
+            "The conversation float must show its title, example and Copy button without a retry detail or approval picture");
+        var box = Descendants(shown).OfType<ProgressGuideExample>().Single();
+        string? written = null;
+        box.WriteClipboard = value => { written = value; return true; };
+        Invoke(button);
+        await Pump();
+        Check(written == expected && AutomationProperties.GetName(button) == ui.Text("support.share.copied") && !shown.IsActive,
+            "Invoking Copy once must copy the floating guide's prompt without activating its window");
+    }
+
+    /// The guide beside Codex while the user allows Pacer's hooks: three numbered
+    /// clicks and a picture of Codex's Hooks page with the pending count, then
+    /// a done line once the engine sees the hooks allowed.
+    private static async Task CheckCodexHooksGuideFloat(SettingsWindow settings, UiText ui)
+    {
+        var area = PresentationWait.FloatWorkArea(new(100, 80, 1600, 1000));
+        CodexHooks? hooks = new("needsApproval", 3, true, HookCount: 7);
+        var shown = new CodexHooksGuideFloat(() => hooks, () => false, ui, settings.Resources, area);
+        T Part<T>(string id) where T : FrameworkElement => Descendants(shown).OfType<T>().First(value => AutomationProperties.GetAutomationId(value) == id);
+        bool closed = false; shown.Closed += (_, _) => closed = true;
+        try
+        {
+            shown.Follow(); await Pump();
+            var handle = new System.Windows.Interop.WindowInteropHelper(shown).Handle;
+            Check(shown.IsVisible && shown.Topmost && !shown.IsActive && (NativeStyle(handle) & 0x08000000) != 0,
+                "The Codex guide floats beside Codex without taking focus");
+            Check(Part<TextBlock>("codex_hooks_guide.title").Text == ui.Text("codex.hooks.guide.title")
+                && AutomationProperties.GetName(Part<StackPanel>("codex_hooks_guide.steps")).Contains(CodexHooksGuideFloat.PluginName, StringComparison.Ordinal),
+                "It names the three clicks, with Pacer's plugin as Codex lists it");
+            string pending = ui.Text("codex.hooks.guide.picture.review").Replace("%ld", "3", StringComparison.Ordinal);
+            string Total(int count) => ui.Text("codex.hooks.guide.picture.count").Replace("%ld", count.ToString(System.Globalization.CultureInfo.CurrentCulture), StringComparison.Ordinal);
+            Check(Descendants(shown).OfType<DecorativeBorder>().Count() == 1 && Descendants(shown).OfType<TextBlock>().Any(value => value.Text == pending)
+                && Descendants(shown).OfType<TextBlock>().Any(value => value.Text == Total(7)),
+                "Its picture shows the hooks still waiting for review, out of the installed plugin's seven");
+            hooks = new("needsApproval", 9, true, HookCount: 9);
+            shown.Follow(); await Pump();
+            Check(Descendants(shown).OfType<TextBlock>().Any(value => value.Text == Total(9)), "An updated plugin's picture counts nine hooks");
+            var bounds = NativeBounds(handle);
+            Check(Math.Abs(bounds.Right - area.Right) <= 12 && Math.Abs(bounds.Bottom - area.Bottom) <= 12, "It sits in the corner of Settings' screen");
+            hooks = new("running");
+            shown.Follow(); await Pump();
+            Check(Part<TextBlock>("codex_hooks_guide.done").IsVisible && !Part<TextBlock>("codex_hooks_guide.title").IsVisible,
+                "Once the hooks are allowed it says so in place of the steps");
+            Check(CodexHooksGuideFloat.Phase("installFailed") == "gone" && CodexHooksGuideFloat.Phase("notInstalled") == "steps",
+                "A state the guide doesn't describe closes it");
+            Invoke(Part<Button>("codex_hooks_guide.close"));
+            await Pump();
+            Check(closed && !shown.IsVisible, "Close dismisses the Codex guide");
+        }
+        finally { if (!closed) shown.Close(); }
     }
     private static long NativeStyle(IntPtr handle) => GetWindowLongPtr(handle, -20).ToInt64();
     private static System.Drawing.Rectangle NativeBounds(IntPtr handle)

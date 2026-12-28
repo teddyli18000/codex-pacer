@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -20,10 +22,9 @@ public partial class App : Application
     private DeepSeekConnectionCoordinator? webConnection;
     private ClaudeConnectionCoordinator? claudeConnection;
     private HarnessAccounts? harnessAccounts;
-    private Forms.NotifyIcon? tray;
-    private System.Drawing.Icon? trayIcon;
+    internal TrayIcons? Tray { get; private set; }
     private IslandWindow? island;
-    private bool quitting;
+    private bool quitting, sleeping;
     private DesktopPreferences preferences = new();
     private PreferencesStore? preferencesStore;
     private PreferencesSession? settingsSession;
@@ -34,16 +35,34 @@ public partial class App : Application
     private IStartupRegistration? startupRegistration;
     private UiText? ui;
     private bool demo;
+    private string? demoAlert;
+    private bool demoAlertHold;
+    private bool demoAlertSound;
+    private bool demoSubagents, demoCodexWindows, demoAntigravity, demoAntigravityGuide;
+    private readonly HashSet<string> shownProgressApprovals = new(StringComparer.Ordinal);
+    private readonly HashSet<string> shownMissedConversations = new(StringComparer.Ordinal);
     private string? demoPreferencesFile;
     private Guid? demoPreferencesScope;
     private bool? demoDark;
     private string engineExecutable = "";
     private readonly TaskCompletionSource engineReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long engineReadyTicks;
-    private bool restartingAfterEngineExit;
+    private bool restarting;
+    private int pendingPowerChanges;
+    private EngineKernelWatchdog? kernelWatchdog;
+    private readonly Stopwatch kernelClock = new();
+    private System.Windows.Threading.DispatcherTimer? kernelTimer;
+    [DllImport("kernel32.dll")]
+    private static extern long GetTickCount64();
 
     protected override async void OnStartup(StartupEventArgs e)
     {
+        if (Environment.GetEnvironmentVariable(PresentationTestDisplay.EnvironmentKey) is string display && e.Args.Contains("--reference-fixture"))
+        {
+            try { PresentationTestDisplay.Start(display); }
+            catch (Exception error) { Console.Error.WriteLine(error.Message); Shutdown(1); return; }
+            Exit += (_, args) => args.ApplicationExitCode = PresentationTestDisplay.Current!.ExitCode(args.ApplicationExitCode);
+        }
         base.OnStartup(e);
         if (!WindowsPlatformPolicy.Supports(Environment.OSVersion.Version.Major, Environment.OSVersion.Version.Build))
         {
@@ -69,7 +88,16 @@ public partial class App : Application
             catch { Shutdown(1); }
             return;
         }
-        demo = e.Args.Contains("--demo");
+        demoAntigravity = e.Args.Contains("--demo-antigravity");
+        demoAntigravityGuide = e.Args.Contains("--demo-antigravity-guide");
+        demo = demoAntigravity || demoAntigravityGuide || e.Args.Contains("--demo");
+        demoSubagents = demo && e.Args.Contains("--demo-subagents");
+        demoCodexWindows = demo && e.Args.Contains("--demo-codex-windows");
+        int alertIndex = Array.IndexOf(e.Args, "--demo-alert");
+        if (demo && alertIndex >= 0 && alertIndex + 1 < e.Args.Length &&
+            e.Args[alertIndex + 1] is "completed" or "interrupted" or "approval" or "many") demoAlert = e.Args[alertIndex + 1];
+        demoAlertHold = demoAlert != null && e.Args.Contains("--demo-alert-hold");
+        demoAlertSound = demo && e.Args.Contains("--demo-alert-sound");
         int themeIndex = Array.IndexOf(e.Args, "--theme");
         if (themeIndex >= 0)
         {
@@ -93,6 +121,7 @@ public partial class App : Application
         }
         bool referenceFixture = e.Args.Contains("--reference-fixture");
         if (referenceFixture && !demo) throw new ArgumentException("Reference fixtures require demo mode.");
+        bool kernelTimeFixture = referenceFixture && e.Args.Contains("--kernel-time-fixture");
         // Bitmap-only reference exports cannot sample another native HWND.
         // Material acceptance uses protected desktop captures in BackdropTests.
         if (referenceFixture) preferences = preferences with { IslandAppearance = "classic" };
@@ -107,9 +136,9 @@ public partial class App : Application
         if (providersIndex >= 0)
         {
             if (!demo || providersIndex + 1 >= e.Args.Length) throw new ArgumentException("Provider fixtures require demo mode.");
-            string[] known = ["codex", "claude", "deepseek", "workbuddy", "workbuddy-ai"];
+            string[] known = ["codex", "claude", "deepseek", "workbuddy", "workbuddy-ai", "antigravity"];
             string[] providers = e.Args[providersIndex + 1] == "all" ? ["codex", "claude", "deepseek"] : e.Args[providersIndex + 1].Split(',');
-            if (providers.Length is < 1 or > 5 || providers.Distinct().Count() != providers.Length || providers.Any(value => !known.Contains(value)))
+            if (providers.Length < 1 || providers.Length > known.Length || providers.Distinct().Count() != providers.Length || providers.Any(value => !known.Contains(value)))
                 throw new ArgumentException("Unknown demo providers.");
             preferences = preferences with { ProviderModes = known.ToDictionary(provider => provider, provider => providers.Contains(provider) ? "enabled" : "disabled") };
         }
@@ -121,17 +150,17 @@ public partial class App : Application
             if (position < 0) throw new ArgumentException("Unknown island position.");
         }
         int stage = 0, stageIndex = Array.IndexOf(e.Args, "--stage");
-        if (stageIndex >= 0 && (!demo || stageIndex + 1 >= e.Args.Length || !int.TryParse(e.Args[stageIndex + 1], out stage) || stage < 0 || stage > 3))
-            throw new ArgumentException("Demo stage must be between zero and three.");
+        const int lastStage = 4;
+        if (stageIndex >= 0 && (!demo || stageIndex + 1 >= e.Args.Length || !int.TryParse(e.Args[stageIndex + 1], out stage) || stage < 0 || stage > lastStage))
+            throw new ArgumentException($"Demo stage must be between 0 and {lastStage}.");
         int capture = Array.IndexOf(e.Args, "--capture-preview");
         bool captureSettings = e.Args.Contains("--settings-preview");
         if (captureSettings && (!demo || capture < 0)) throw new ArgumentException("Settings capture requires a demo preview destination.");
         int paneIndex = Array.IndexOf(e.Args, "--settings-pane");
         if (paneIndex >= 0)
         {
-            if (!demo || !captureSettings || paneIndex + 1 >= e.Args.Length || e.Args[paneIndex + 1] is not ("overview" or "history" or "general" or "appearance" or "collapsed" or "expandedPanel" or "codex" or "claude" or "deepseek" or "modules" or "harness.workbuddy" or "harness.workbuddy-ai" or "notifications" or "reminders" or "remote" or "about" or "support"))
+            if (!demo || !captureSettings || paneIndex + 1 >= e.Args.Length || e.Args[paneIndex + 1] is not ("overview" or "history" or "general" or "appearance" or "appearance.position" or "position" or "showExpand" or "collapseExpand" or "layout" or "collapsed" or "collapsedBar" or "expandedPanel" or "codex" or "claude" or "deepseek" or "modules" or "harness.workbuddy" or "harness.workbuddy-ai" or "harness.antigravity" or "notifications" or "reminders" or "remote" or "about" or "support"))
                 throw new ArgumentException("Settings pane fixtures require a supported demo preview.");
-            preferences = preferences with { LastSettingsPane = e.Args[paneIndex + 1] };
         }
         if (capture >= 0 && (!demo || capture + 1 >= e.Args.Length || !Path.IsPathFullyQualified(e.Args[capture + 1])))
             throw new ArgumentException("Preview capture requires demo mode and an absolute output path.");
@@ -188,6 +217,12 @@ public partial class App : Application
             (preferences, preferencesUnavailable) = preferencesStore.Load(migrateOptIns: !demo);
             if (positionIndex < 0) position = Array.IndexOf(positions, preferences.Position);
         }
+        if (paneIndex >= 0)
+        {
+            string destination = e.Args[paneIndex + 1];
+            preferences = preferences with { LastSettingsPane = DesktopPreferences.SettingsPage(destination),
+                SettingsLayoutTab = DesktopPreferences.EditorTab(destination) ?? preferences.SettingsLayoutTab };
+        }
         string language = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh" ? "zh-Hans" : "en";
         if (preferencesStore != null && preferences.Language != "system") language = preferences.Language;
         int languageIndex = Array.IndexOf(e.Args, "--language");
@@ -204,11 +239,19 @@ public partial class App : Application
             Dispatcher, bridgeEnabled: !demo, newSession: async () => settingsSession != null &&
                 await settingsSession.ChangeAsync(value => value with { ClaudeOrganization = "" }) == PreferencesApplyResult.Applied);
         var accounts = harnessAccounts = HarnessAccounts.ForWorkBuddy(ui, demo, Dispatcher);
+        engine.Snapshot += async _ =>
+        {
+            if (quitting || !engineReady.Task.IsCompletedSuccessfully) return;
+            try { await claudeConnection.ModuleChangedAsync(); }
+            catch (Exception error) when (ProviderLoginWindow.Recoverable(error) || error is EngineCommandException)
+            { if (!quitting) island?.SetStatus(ui.Text("windows.connection.refresh_failed")); }
+        };
         engine.Snapshot += snapshot =>
         {
             // Colors come with the registry entry; the island redraws on its next snapshot.
             PacerPalette.RegisterModules(snapshot.Modules);
             WindowsConversationApplication.Register(snapshot.Modules);
+            UpdateProgressGuideFloat();
             foreach (var account in accounts.All)
                 account.SetEnabled(snapshot.Modules?.Any(module =>
                     module.Provider == account.Provider && module is { Enabled: true, ReportsAccountCredits: true }) == true);
@@ -226,7 +269,7 @@ public partial class App : Application
         var applications = demo ? new WindowsDesktopApplications(_ => true, _ => true) : new WindowsDesktopApplications();
         island = new IslandWindow(engine, demo, language == "zh-Hans", position, desktopApplications: applications,
             displayMode: positionIndex >= 0 ? 2 : Array.IndexOf(new[] { "automatic", "notch", "floating" }, preferences.DisplayMode),
-            canConnectDeepSeekWeb: () => webConnection.Available, harnessAccounts: accounts);
+            canConnectDeepSeekWeb: () => webConnection.Available, harnessAccounts: accounts) { HoldsDemoAlert = demoAlertHold };
         island.Presence.Changed += OnPresenceChanged;
         if (capture < 0 || activationQa != null)
             instanceActivation = new WindowsInstanceActivation(island, action =>
@@ -268,7 +311,27 @@ public partial class App : Application
                 await settingsSession.ChangeAsync(value => engine.LatestSnapshot?.WslAvailability == "unavailable"
                     ? value with { MonitorWSL = false } : value);
             });
+            // The Collaboration guide's steps tick once the ledger shows a run, and one that
+            // ended. Cleanup removes runs, so each is kept once seen.
+            bool knownRan = settingsSession.Current.CodexDelegationIntroRan, knownEnded = settingsSession.Current.CodexDelegationIntroFinished;
+            engine.Snapshot += snapshot =>
+            {
+                if (snapshot.CodexDelegation is not { } runs) return;
+                bool ran = runs.SeenRun == true && !knownRan, ended = runs.SeenEnded == true && !knownEnded;
+                if (!ran && !ended) return;
+                knownRan |= ran; knownEnded |= ended;
+                _ = Dispatcher.InvokeAsync(async () =>
+                {
+                    if (quitting) return;
+                    await settingsSession.ChangeAsync(value => value with
+                    {
+                        CodexDelegationIntroRan = value.CodexDelegationIntroRan || ran || ended,
+                        CodexDelegationIntroFinished = value.CodexDelegationIntroFinished || ended
+                    });
+                });
+            };
         }
+        island.CompactSession = settingsSession;
         island.SaveIslandPlacement = edit => settingsSession.ChangeAsync(edit);
         notificationActions = new NotificationActions(engineReady.Task, () => quitting || settingsSession.Current.SystemNotifications != true, island.Reveal,
             () => engine.SendAsync("snoozeDeepSeekSpike"), OpenNotificationLink, notificationLifetime.Token, () => applications.Open("deepseek"),
@@ -279,7 +342,9 @@ public partial class App : Application
                 if (quitting || !settingsSession.Current.SystemNotifications || plan.Context != link.Context || plan.Provider != link.Provider ||
                     !await applications.OpenConversationAsync(plan, context => engine.QueryAsync<bool>("activateActivityHost", new { context }))) return false;
                 await engine.SendAsync("completeActivityOpen", new { context = link.Context }); return true;
-            });
+            },
+            provider => { Dispatcher.Invoke(() => OpenProviderSettings(provider)); return true; },
+            () => WindowsConversationApplication.OpenApplicationAsync("antigravity"));
         notifications = new NotificationSession(settingsSession,
             demo ? new DemoSystemNotifications() : new WindowsSystemNotifications(Path.Combine(AppContext.BaseDirectory, "Assets/Pacer.ico")),
             action => Dispatcher.InvokeAsync(action), action => _ = notificationActions.HandleReferenceAsync(action), demo, () => applications.CanOpenHarness);
@@ -292,26 +357,27 @@ public partial class App : Application
                 value.IslandPlacement != preferences.IslandPlacement) launchPosition = null;
             preferences = value;
             island.ApplyPreferences(launchPosition is int forced ? value with { Position = positions[forced], DisplayMode = "floating", IslandPlacement = null } : value);
+            Tray?.ApplyPreferences(value);
         };
         island.ApplyPreferences(positionIndex >= 0 ? preferences with { Position = positions[position], DisplayMode = "floating", IslandPlacement = null } : preferences);
         MainWindow = island;
-        var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add(ui.Text("windows.show_island"), null, (_, _) => Dispatcher.Invoke(island.Reveal));
-        menu.Items.Add(ui.Text("common.settings"), null, (_, _) => Dispatcher.Invoke(OpenSettings));
-        menu.Items.Add(ui.Text("common.quit"), null, (_, _) => Dispatcher.Invoke(Quit));
-        trayIcon = new System.Drawing.Icon(Path.Combine(AppContext.BaseDirectory, "Assets/Pacer.ico"), 32, 32);
-        tray = new Forms.NotifyIcon { Icon = trayIcon, Text = "Codex Pacer", ContextMenuStrip = menu, Visible = capture < 0 };
-        tray.DoubleClick += (_, _) => Dispatcher.Invoke(island.Reveal);
+        if (capture < 0)
+        {
+            var tray = Tray = new TrayIcons(ui, island, engine, preferences, OpenSettings, Quit);
+            island.TaskbarIconAnchor = uid => tray.Anchor(uid);
+        }
         island.QuitRequested += Quit;
         island.SettingsRequested += OpenSettings;
         island.ProviderSettingsRequested += OpenProviderSettings;
+        island.ResetExpiriesRequested += async () => { OpenSettings(); if (settings != null) await settings.ShowResetExpiriesAsync(); };
         island.DeepSeekWebSignInRequested += async context =>
         {
             try { if (webConnection != null) await webConnection.ConnectAsync(context); }
             catch (Exception error) when (DeepSeekLoginWindow.Recoverable(error) || error is EngineCommandException)
             { if (!quitting) island.SetStatus(ui.Text("windows.connection.refresh_failed")); }
         };
-        island.Show();
+        if (preferences.TaskbarMode) island.StartTaskbarPresentation();
+        else island.Show();
         if (activationQa != null && e.Args.Contains("--hide-before-activation")) island.Hide();
         if (capture < 0 && e.Args.Contains("--settings")) OpenSettings();
         string executable = Path.Combine(AppContext.BaseDirectory, "Engine", "PacerEngine.exe");
@@ -321,18 +387,34 @@ public partial class App : Application
         try
         {
             string? runtimeRoot = null, codexProgressRuntimeRoot = null;
+            string? watchdogRoot = null;
             EngineCrashLog? crashLog = null;
             if (!demo)
                 try
                 {
                     var identity = WindowsInstallationIdentity.ForApp(AppContext.BaseDirectory);
+                    watchdogRoot = identity.DataRoot;
                     runtimeRoot = Path.Combine(identity.DataRoot, "ClaudeRuntime");
                     codexProgressRuntimeRoot = identity.CodexProgressRuntimeRoot;
                     crashLog = EngineCrashLog.Prepare(Path.Combine(identity.DataRoot, EngineCrashLog.Folder), typeof(App).Assembly.GetName().Version?.ToString() ?? "0.0.0");
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { }
+            if (demo && kernelTimeFixture && activationQa != null && demoPreferencesFile != null)
+            {
+                watchdogRoot = Path.GetDirectoryName(demoPreferencesFile);
+                crashLog = EngineCrashLog.Prepare(Path.Combine(watchdogRoot!, EngineCrashLog.Folder), typeof(App).Assembly.GetName().Version?.ToString() ?? "0.0.0");
+            }
+            if (capture < 0 && watchdogRoot != null && crashLog != null)
+            {
+                kernelWatchdog = new(kernelTimeFixture ? EngineKernelThread.Fixture : EngineKernelThread.DispatchManager,
+                    Path.Combine(watchdogRoot, "engine-watchdog.json"), crashLog, Restart, GetTickCount64);
+                kernelTimer = new() { Interval = EngineKernelWindow.Interval };
+                kernelTimer.Tick += (_, _) => SampleKernelTime();
+                engine.Snapshot += StartKernelWatchdog;
+            }
             await engine.StartAsync(executable, demo, language, configuration: preferences.EngineConfiguration(), referenceFixture: referenceFixture,
-                claudeRuntimeRoot: runtimeRoot, codexProgressRuntimeRoot: codexProgressRuntimeRoot, crashLog: crashLog);
+                claudeRuntimeRoot: runtimeRoot, codexProgressRuntimeRoot: codexProgressRuntimeRoot, crashLog: crashLog, demoSubagents: demoSubagents, demoAlert: demoAlert, demoAlertSound: demoAlertSound,
+                demoAntigravity: demoAntigravity, demoAntigravityGuide: demoAntigravityGuide, kernelTimeFixture: kernelTimeFixture, demoCodexWindows: demoCodexWindows);
             ShellProjection.Ready();
             engineReady.TrySetResult();
             engineReadyTicks = Environment.TickCount64;
@@ -343,7 +425,7 @@ public partial class App : Application
             await island.SynchronizeExpansionAsync();
             if (preferencesUnavailable) island.SetStatus(ui.Text("windows.settings.read_failed"));
             if (demo && stage != 0) await engine.SendAsync("demoStage", new { demoStage = stage });
-            if (demo && !e.Args.Contains("--collapsed")) island.Reveal();
+            if (demo && demoAlert == null && !e.Args.Contains("--collapsed") && (!preferences.TaskbarMode || capture >= 0)) island.Reveal();
             if (capture < 0 && !preferencesUnavailable) await BeginGuidesAsync(e.Args);
             if (capture < 0) await StartWindowsUpdaterAsync(e.Args);
             if (capture >= 0)
@@ -362,6 +444,7 @@ public partial class App : Application
                 }
                 else
                 {
+                    if (demoAlert != null) await island.WaitForDemoAlertAsync();
                     await island.WaitForPresentationAsync();
                     island.CapturePreview(e.Args[capture + 1]);
                 }
@@ -389,10 +472,42 @@ public partial class App : Application
             settings.SignedReleaseNotesRequested += ShowSignedUpdateNotes;
             settings.Closed += (_, _) => settings = null;
         }
-        settings.Show(); settings.Activate();
+        if (!settings.IsVisible && !demo) _ = CheckCodexHooksOnOpen();
+        settings.Show();
+        if (PresentationTestDisplay.Current == null) settings.Activate();
     }
 
-    private readonly System.Collections.Generic.Dictionary<string, string> pushedAccountCredits = new(StringComparer.Ordinal);
+    private async Task CheckCodexHooksOnOpen()
+    {
+        try
+        {
+            await engineReady.Task;
+            if (!quitting && engine?.LatestSnapshot?.CodexHooks?.ChecksOnSettingsOpen == true)
+                await engine.SendAsync("codexHookSettingsOpened");
+        }
+        catch (Exception error) when (ProviderLoginWindow.Recoverable(error) || error is EngineCommandException) { }
+    }
+
+    private void UpdateProgressGuideFloat()
+    {
+        if (engine is not { } client || settingsSession == null || ui == null || island == null) return;
+        HarnessGuideFloat.Follow();
+        var module = client.LatestSnapshot?.Modules?.FirstOrDefault(value => value.Provider == "antigravity");
+        bool active = !sleeping && !quitting && !client.IsConnectionClosed;
+        if (module == null) return;
+        bool ringEnabled = !settingsSession.Current.DisabledHarnessProgress.Contains(module.Provider, StringComparer.Ordinal);
+        var trigger = module.GetProgressGuideFloatTrigger(shownProgressApprovals, shownMissedConversations, active, ringEnabled, demo, demoAntigravityGuide);
+        if (trigger == null) return;
+        trigger.Remember(shownProgressApprovals, shownMissedConversations);
+        if (HarnessGuideFloat.Current?.Provider == module.Provider) return;
+        var appearance = island.AppearanceSource?.Current;
+        bool dark = demoDark ?? appearance?.Dark ?? SettingsWindow.IsSystemDark();
+        var resources = HarnessGuideFloat.StandaloneResources(dark, appearance, AccentPalette.Controls(settingsSession.Current.AccentColor, !demo));
+        var area = PresentationTestDisplay.Current?.WorkPixels ?? Forms.Screen.FromHandle(AppWindows.GetForegroundWindow()).WorkingArea;
+        HarnessGuideFloat.Open(module, client, settingsSession, ui, resources, !dark, area);
+    }
+
+    private readonly Dictionary<string, string> pushedAccountCredits = new(StringComparer.Ordinal);
     private async Task PushAccountCreditsAsync(string provider)
     {
         // Sleep hides the reading without changing the account; the engine keeps
@@ -422,8 +537,17 @@ public partial class App : Application
 
     private async void Restart()
     {
-        if (quitting || settingsSession == null || ui == null) return;
+        if (quitting || restarting || settingsSession == null || ui == null) return;
+        restarting = true;
+        kernelWatchdog?.Reset();
         await settingsSession.WaitForChangesAsync();
+        if (quitting) return;
+        if (kernelWatchdog?.RestartRequested == true && KernelSamplingPaused)
+        {
+            restarting = false;
+            kernelWatchdog.RestartFailed();
+            return;
+        }
         var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, WorkingDirectory = AppContext.BaseDirectory };
         start.ArgumentList.Add("--restart-from"); start.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
         start.ArgumentList.Add("--engine"); start.ArgumentList.Add(engineExecutable);
@@ -431,6 +555,13 @@ public partial class App : Application
         {
             start.ArgumentList.Add("--demo"); start.ArgumentList.Add("--language");
             start.ArgumentList.Add(preferences.Language == "system" ? (CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh" ? "zh-Hans" : "en") : preferences.Language);
+            if (demoSubagents) start.ArgumentList.Add("--demo-subagents");
+            if (demoCodexWindows) start.ArgumentList.Add("--demo-codex-windows");
+            if (demoAlert != null) { start.ArgumentList.Add("--demo-alert"); start.ArgumentList.Add(demoAlert); }
+            if (demoAlertHold) start.ArgumentList.Add("--demo-alert-hold");
+            if (demoAlertSound) start.ArgumentList.Add("--demo-alert-sound");
+            if (demoAntigravity) start.ArgumentList.Add("--demo-antigravity");
+            if (demoAntigravityGuide) start.ArgumentList.Add("--demo-antigravity-guide");
         }
         if (demoPreferencesFile != null)
         {
@@ -444,7 +575,34 @@ public partial class App : Application
             Quit();
         }
         catch (Exception error) when (error is IOException or System.ComponentModel.Win32Exception or InvalidOperationException)
-        { island?.SetStatus(ui.Text("windows.restart_failed")); }
+        { restarting = false; kernelWatchdog?.RestartFailed(); island?.SetStatus(ui.Text("windows.restart_failed")); }
+    }
+
+    private void StartKernelWatchdog(EngineSnapshot snapshot)
+    {
+        engine!.Snapshot -= StartKernelWatchdog;
+        if (quitting || engine.IsConnectionClosed) return;
+        kernelClock.Start();
+        SampleKernelTime();
+        kernelTimer!.Start();
+    }
+
+    private bool KernelSamplingPaused => sleeping || pendingPowerChanges != 0 ||
+        updates?.Status.Busy == true || engine?.IsConnectionClosed != false;
+
+    private void SampleKernelTime()
+    {
+        if (engine?.IsConnectionClosed != false || engine.ProcessId is not int processId)
+        { StopKernelWatchdog(); return; }
+        if (quitting || restarting || KernelSamplingPaused)
+        { kernelWatchdog?.Reset(); return; }
+        kernelWatchdog?.Sample(kernelClock.Elapsed, processId);
+    }
+
+    private void StopKernelWatchdog()
+    {
+        kernelTimer?.Stop();
+        kernelWatchdog?.Dispose();
     }
 
     // An engine that ran for a while and then stopped restarts with the app, as
@@ -453,9 +611,10 @@ public partial class App : Application
     // progress finishes first.
     private void RestartAfterEngineExit(string status)
     {
-        if (quitting || restartingAfterEngineExit || status is not ("engineStopped" or "engineProtocolFailed") || updates?.Status.Busy == true
+        if (status is not ("engineStopped" or "engineProtocolFailed")) return;
+        StopKernelWatchdog();
+        if (quitting || restarting || updates?.Status.Busy == true
             || !EngineRecovery.ShouldRestart(TimeSpan.FromMilliseconds(Environment.TickCount64 - engineReadyTicks))) return;
-        restartingAfterEngineExit = true;
         Restart();
     }
 
@@ -463,6 +622,9 @@ public partial class App : Application
     {
         if (quitting) return;
         quitting = true;
+        Tray?.Dispose();
+        StopKernelWatchdog();
+        HarnessGuideFloat.Current?.Close();
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         if (island != null) island.Presence.Changed -= OnPresenceChanged;
@@ -480,11 +642,15 @@ public partial class App : Application
         notifications?.Dispose();
         notificationLifetime.Dispose();
         if (engine != null) await engine.DisposeAsync();
-        tray?.Dispose();
-        trayIcon?.Dispose();
         if (island != null) island.AllowClose = true;
         instance?.Dispose();
         Shutdown();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        Tray?.Dispose();
+        base.OnExit(e);
     }
 
     private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs change)
@@ -493,11 +659,16 @@ public partial class App : Application
         if (method == null) return;
         Dispatcher.BeginInvoke(new Action(async () =>
         {
+            kernelWatchdog?.Reset();
+            sleeping = change.Mode == PowerModes.Suspend;
+            if (sleeping) HarnessGuideFloat.Current?.Close();
             if (quitting || !engineReady.Task.IsCompletedSuccessfully || engine == null) return;
             foreach (var account in harnessAccounts?.All ?? []) account.SetSleeping(change.Mode == PowerModes.Suspend);
+            pendingPowerChanges++;
             try { await engine.SendAsync(method); }
             catch (Exception error) when (DeepSeekLoginWindow.Recoverable(error) || error is EngineCommandException)
             { if (!quitting && ui != null) island?.SetStatus(ui.Text("windows.connection.refresh_failed")); }
+            finally { pendingPowerChanges--; }
         }));
     }
 
@@ -505,14 +676,14 @@ public partial class App : Application
     // user's return (unlock, reconnect, display on) retries unreachable SSH
     // hosts instead of waiting out their backoff. The engine coalesces bursts
     // and ignores this while asleep.
-    private void OnNetworkAddressChanged(object? sender, EventArgs change) => RequestSSHReconnect();
+    private void OnNetworkAddressChanged(object? sender, EventArgs change) => RequestSSHReconnect(networkChanged: true);
 
     private void OnPresenceChanged() { if (island?.Presence.Present == true) RequestSSHReconnect(); }
 
-    private void RequestSSHReconnect() => Dispatcher.BeginInvoke(new Action(async () =>
+    private void RequestSSHReconnect(bool networkChanged = false) => Dispatcher.BeginInvoke(new Action(async () =>
     {
         if (quitting || !engineReady.Task.IsCompletedSuccessfully || engine == null) return;
-        try { await engine.SendAsync("reconnectSSH"); }
+        try { await engine.SendAsync("reconnectSSH", new { networkChanged }); }
         catch (Exception error) when (DeepSeekLoginWindow.Recoverable(error) || error is EngineCommandException) { }
     }));
 }

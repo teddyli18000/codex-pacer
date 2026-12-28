@@ -81,6 +81,7 @@ public sealed class TaskProgressRing : Grid
         public bool Breathing;
         public Color Color;
         public double Seen;
+        public double? CompactingSince;
         public WeakReference<AnimationLease>? Sweep;
         public int SweepGeneration;
         /// The comet's turn: its angle at `SpinEpoch` and its period. A long
@@ -105,6 +106,12 @@ public sealed class TaskProgressRing : Grid
         }
     }
 
+    internal void SetPreviewTrack(bool light)
+    {
+        track.Stroke = pending.PreviewTrack = DrawingCache.Solid(EstimatePaint.WithAlpha(light ? Colors.Black : Colors.White, 20.0 / 255));
+        pending.InvalidateVisual();
+    }
+
     public TaskProgressRing()
     {
         Width = Height = Diameter; IsHitTestVisible = false; Visibility = Visibility.Collapsed;
@@ -120,20 +127,20 @@ public sealed class TaskProgressRing : Grid
     /// Applies one row's ring. Returns how the ring changed for this task, so
     /// the row can shrink or restore its icon in step with it.
     internal Change Show(string id, string? state, string? lifecycle, double fraction, bool stale, Color color, bool animate,
-                         bool completionPulseOnly = false)
+                         bool completionPulseOnly = false, double? compactingSince = null)
     {
         taskID = id;
         // Making the ring visible raises IsVisibleChanged synchronously. Its
         // looping motion starts once, from the finished state: started midway,
         // it would read stale fields and a later opacity fade would cancel it.
         showing = true;
-        try { StopBreathing(); return Apply(id, state, lifecycle, fraction, stale, color, animate, completionPulseOnly); }
+        try { StopBreathing(); return Apply(id, state, lifecycle, fraction, stale, color, animate, completionPulseOnly, compactingSince); }
         finally { showing = false; UpdateSpin(); }
     }
     private Change Apply(string id, string? state, string? lifecycle, double fraction, bool stale, Color color, bool animate,
-                         bool completionPulseOnly)
+                         bool completionPulseOnly, double? compactingSince)
     {
-        motion = animate; mode = lifecycle ?? "working";
+        motion = animate; mode = compactingSince.HasValue ? "compacting" : lifecycle ?? "working";
         double now = Now;
         Prune(now);
         Memories.TryGetValue(id, out var previous);
@@ -153,6 +160,27 @@ public sealed class TaskProgressRing : Grid
             return Change.Disappeared;
         }
         Visibility = Visibility.Visible;
+        if (compactingSince.HasValue)
+        {
+            // The first reported estimate can arrive with the start signal. Later snapshots
+            // and rebuilt rows keep that first ring until this compaction ends.
+            var held = previous ?? new Memory();
+            if (held.CompactingSince != compactingSince)
+            {
+                held.CompactingSince = compactingSince; held.State = state;
+                held.From = held.To = state == "reported" ? Math.Clamp(fraction, 0, 1) : 0;
+                held.Duration = 0; held.Sweep = null; held.SweepGeneration++;
+                held.Stale = stale; held.Full = held.To >= 0.9995; held.Done = lifecycle == "done"; held.Breathing = false;
+            }
+            Halt();
+            pendingShown = held.State == "pending"; dim = held.Stale; targetFraction = held.To;
+            Opacity = 1; ink.Color = color; ghost.Opacity = 0;
+            arc.Stale = dim; arc.Opacity = dim ? StaleOpacity : 1;
+            track.Opacity = pendingShown ? 0 : 1; pending.Opacity = pendingShown ? PendingOpacity : 0;
+            SetFraction(held.To); held.Color = color; held.Seen = now; Memories[id] = held;
+            return previous == null ? Change.Appeared : Change.Shown;
+        }
+        if (previous != null) previous.CompactingSince = null;
         bool appeared = previous == null || previous.State == "";
         // Colour follows the icon: provider, attention, failure or read.
         if (animate && previous != null && previous.Color != color)
@@ -296,7 +324,7 @@ public sealed class TaskProgressRing : Grid
         rotation.BeginAnimation(RotateTransform.AngleProperty, null);
         foreach (var element in new UIElement[] { this, pending, track, ghost, arc, flow, step }) element.BeginAnimation(OpacityProperty, null);
         BeginAnimation(DisplayFractionProperty, null); BeginAnimation(GhostFractionProperty, null);
-        flow.BeginAnimation(EstimatePaint.FrontProperty, null); flow.Flowing = false; pending.BeginAnimation(CometPaint.TailProperty, null);
+        flow.BeginAnimation(EstimatePaint.FlowHeadProperty, null); flow.Flowing = false; pending.BeginAnimation(CometPaint.TailProperty, null);
         scale.BeginAnimation(ScaleTransform.ScaleXProperty, null); scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
         ink.BeginAnimation(SolidColorBrush.ColorProperty, null);
     }
@@ -378,20 +406,11 @@ public sealed class TaskProgressRing : Grid
         double? travel = live && !pendingShown && !dim && mode == "working" && targetFraction is > 0.04 and < 0.9995 ? targetFraction : null;
         if (travel != flowingTo)
         {
-            flowLease?.Dispose(); flowLease = null; flow.BeginAnimation(EstimatePaint.FrontProperty, null);
+            flowLease?.Dispose(); flowLease = null; flow.BeginAnimation(EstimatePaint.FlowHeadProperty, null);
             flowingTo = travel; flow.Flowing = travel != null;
+            // One run from the arc's start out through its head, then a rest; it never passes the head.
             if (travel is double fraction)
-            {
-                // One run from the arc's start out through its head, then a rest; it never passes the head.
-                double reach = fraction + EstimatePaint.FlowLengths[0];
-                var run = new DoubleAnimationUsingKeyFrames { Duration = TimeSpan.FromSeconds(EstimatePaint.FlowPeriod), RepeatBehavior = RepeatBehavior.Forever,
-                    BeginTime = TimeSpan.FromSeconds(-(now % EstimatePaint.FlowPeriod)) };
-                run.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-                run.KeyFrames.Add(new LinearDoubleKeyFrame(reach, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(EstimatePaint.FlowTravel))));
-                run.KeyFrames.Add(new DiscreteDoubleKeyFrame(reach, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(EstimatePaint.FlowPeriod))));
-                Timeline.SetDesiredFrameRate(run, TravelFrameRate);
-                flowLease = new AnimationLease(run, clock => flow.ApplyAnimationClock(EstimatePaint.FrontProperty, clock));
-            }
+                flowLease = new AnimationLease(EstimatePaint.Travel(0, fraction, now, TravelFrameRate), clock => flow.ApplyAnimationClock(EstimatePaint.FlowHeadProperty, clock));
         }
         flow.Limit = targetFraction;
         // A long step: the light stops and the stretch past the head breathes.

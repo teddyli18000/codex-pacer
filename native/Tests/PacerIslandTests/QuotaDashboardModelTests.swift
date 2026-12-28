@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import PacerCore
 @testable import PacerIsland
@@ -206,5 +208,111 @@ final class QuotaDashboardModelTests: XCTestCase {
         XCTAssertEqual(model.providerSourceText(.codex), L10n.text("quota.source_codex"))
         XCTAssertNil(model.providerSourceText(.claude), "A synthetic snapshot without source provenance cannot invent it")
         XCTAssertEqual(model.selectedProvider, .claude)
+    }
+
+    func testCodexResetsExpiringInsideTheLeadTimeWarnAndOpenHistory() throws {
+        let (model, defaults) = try fixture()
+        let reset = QuotaResetSummary(availableCount: 3, credits: [
+            QuotaResetCredit(id: "synthetic-a", status: "available", expiresAt: now.addingTimeInterval(7_200), grantedAt: now),
+            QuotaResetCredit(id: "synthetic-b", status: "available", expiresAt: now.addingTimeInterval(30 * 3_600), grantedAt: now),
+            QuotaResetCredit(id: "synthetic-c", status: "available", expiresAt: now.addingTimeInterval(10 * 86_400), grantedAt: now)])
+        publish(QuotaSnapshot(buckets: [bucket("codex", [window("codex/week", minutes: 10080)])], capturedAt: now,
+            accountScope: "synthetic-codex", resetCredits: reset), for: .codex, to: model)
+        func item() -> CompactWarningPresentation.Item? { model.compactWarningItems.first { $0.kind == .resetExpiry } }
+        XCTAssertEqual(model.resetExpiryLeadDays, ResetExpiryReminder.defaultLeadDays)
+        XCTAssertTrue(CompactIslandComponent.activeWarnings(model).contains(.resetExpiry))
+        model.setResetExpiryLeadDays(1)
+        XCTAssertEqual(item()?.help, L10n.text("warning.reset_expiry_help", 1, CompactDuration.text(7_200), L10n.date(now.addingTimeInterval(7_200), time: .standard)))
+        model.setResetExpiryLeadDays(2)
+        XCTAssertEqual(defaults.integer(forKey: ResetExpiryReminder.defaultsKey), 2, "The lead time is saved at once")
+        XCTAssertEqual(item()?.help, L10n.text("warning.reset_expiry_help", 1, CompactDuration.text(7_200), L10n.date(now.addingTimeInterval(7_200), time: .standard))
+            + L10n.text("warning.reset_expiry_more", 1))
+        model.setResetExpiryLeadDays(90)
+        XCTAssertEqual(model.resetExpiryLeadDays, ResetExpiryReminder.defaultLeadDays, "A lead time outside the range falls back to the default")
+        publish(QuotaSnapshot(buckets: [bucket("codex", [window("codex/week", minutes: 10080)])], capturedAt: now,
+            accountScope: "synthetic-codex", resetCredits: QuotaResetSummary(availableCount: 0, credits: [])), for: .codex, to: model)
+        XCTAssertNil(item(), "Nothing available, nothing to lose")
+
+        // The panel's capsule asks History for Codex's deadlines exactly once.
+        var destinations: [SettingsDestination?] = []
+        model.onSettings = { destinations.append($0) }
+        model.openResetExpiries()
+        XCTAssertEqual(destinations, [.page(.history)])
+        XCTAssertTrue(model.takeResetExpiryRequest()); XCTAssertFalse(model.takeResetExpiryRequest())
+    }
+
+    func testResetCapsuleTakesTurnsBesideOtherDialsInTheBarsRhythm() async throws {
+        func account(_ credits: [QuotaResetCredit], count: Int = 3) -> QuotaAccountPresentation {
+            QuotaAccountPresentation(snapshot: QuotaSnapshot(buckets: [], capturedAt: now, accountScope: "synthetic-codex",
+                resetCredits: QuotaResetSummary(availableCount: count, credits: credits)), context: "", now: now)
+        }
+        let dated = account([QuotaResetCredit(id: "synthetic-a", status: "available", expiresAt: now.addingTimeInterval(30 * 3_600), grantedAt: now)])
+        let text = try XCTUnwrap(dated.panelText), count = try XCTUnwrap(dated.panelCountText), time = try XCTUnwrap(dated.panelTimeText)
+        XCTAssertEqual(CodexResetCapsule.turns(dated, alternates: false), [text], "Alone on its title row it shows the whole line")
+        XCTAssertEqual(CodexResetCapsule.turns(dated, alternates: true), [count, time], "Beside other dials the count and the time left take turns")
+        let undated = account([QuotaResetCredit(id: "synthetic-b", status: "available", expiresAt: nil, grantedAt: now)])
+        XCTAssertEqual(CodexResetCapsule.turns(undated, alternates: true), [try XCTUnwrap(undated.panelCountText)],
+            "Without a known deadline the count stays")
+        XCTAssertEqual(CodexResetCapsule.turns(account([], count: 0), alternates: true), [], "No reset, no capsule")
+
+        // The turns run on the collapsed bar's own rotation and clock.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 40), styleMask: .borderless, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: QuotaLinkButton(title: text, turns: [count, time], action: {}).fixedSize())
+        host.frame = window.contentRect(forFrameRect: window.frame); window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        func find(_ view: NSView) -> AlternatingQuotaView? {
+            (view as? AlternatingQuotaView) ?? view.subviews.lazy.compactMap(find).first
+        }
+        let rotation = try XCTUnwrap(find(host))
+        let layers = try XCTUnwrap(rotation.layer?.sublayers)
+        XCTAssertEqual(layers.count, 2)
+        let turn = try XCTUnwrap(layers[0].animation(forKey: "alternate"))
+        XCTAssertEqual(turn.beginTime, AlternatingQuotaText.epoch)
+        XCTAssertEqual(turn.duration, 2 * AlternatingQuotaText.interval, accuracy: 0.001)
+    }
+}
+
+extension QuotaDashboardModelTests {
+    func testAntigravityGroupDrivesTheDashboardAndCompactQuota() throws {
+        let domain = testDefaultsName("antigravity-gauges")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { removeTestDefaults(domain) }
+        var modules = ProviderModules(codexMode: .disabled, claudeMode: .disabled, deepseekMode: .disabled)
+        modules.setMode(.enabled, for: .antigravity); modules.save(to: defaults)
+        let model = IslandModel(demo: true, demoArguments: nil, defaults: defaults,
+            installation: .init(codexInstalled: false, claudeInstalled: false))
+        model.now = now
+        let sample = snapshot([bucket("gemini", [window("antigravity:gemini-weekly", minutes: 10080, used: 10)]),
+                               bucket("3p", [window("antigravity:3p-5h", minutes: 300, used: 90),
+                                             window("antigravity:3p-weekly", minutes: 10080, used: 40)])])
+        publish(sample, for: .antigravity, to: model)
+        model.history.record(sample)
+        XCTAssertEqual(model.dashboardQuota(provider: .antigravity, period: .weekly).remainingPercent, 90)
+        XCTAssertNil(model.providerWindow(.antigravity, period: .fiveHour))
+        XCTAssertEqual(model.fiveHourAlert(.antigravity), .low(10))
+        let item = try XCTUnwrap(model.compactLayout.quotaItems.first)
+        let geminiBar = model.compactPresentation()
+        XCTAssertEqual(geminiBar.item(item.rawValue)?.quota?.rings.map(\.remaining), [90])
+        XCTAssertEqual(geminiBar.quotaServices?.first { $0.provider == .antigravity }?.periods, [.weekly])
+        model.setQuotaPreference("3p", key: AntigravityQuotaGroup.defaultsKey)
+        let thirdPartyBar = model.compactBarSnapshot()
+        XCTAssertEqual(thirdPartyBar.context.sources.first { $0.provider == .antigravity }?.selectedBucketID, "3p")
+        XCTAssertEqual(thirdPartyBar.output.quotaServices?.first { $0.provider == .antigravity }?.periods, [.fiveHour, .weekly])
+        let bar = try XCTUnwrap(thirdPartyBar.output.item(item.rawValue))
+        XCTAssertEqual(bar.quota?.ringStyle, .split)
+        XCTAssertEqual(bar.quota?.rings.map(\.remaining), [10, 60])
+        XCTAssertEqual(bar.entries.map(\.stripText), ["60"])
+        XCTAssertEqual(model.dashboardQuota(provider: .antigravity, period: .weekly).remainingPercent, 60)
+        let history = model.quotaHistoryPresentation(.antigravity)
+        XCTAssertEqual(history.buckets.map(\.id), ["gemini", "3p"])
+        XCTAssertEqual(history.buckets.compactMap(\.title), AntigravityQuotaGroup.allCases.map(\.name))
+        XCTAssertEqual(model.providerHistory(.antigravity).cycles.count, 2)
+        XCTAssertEqual(defaults.string(forKey: AntigravityQuotaGroup.defaultsKey), "3p")
+        for style in [ExpandedQuotaStyle.classic, .split] {
+            style.save(to: defaults)
+            let view = NSHostingView(rootView: QuotaDashboardView(model: model, providers: [.antigravity]).frame(width: 320))
+            XCTAssertGreaterThan(view.fittingSize.height, 80)
+        }
     }
 }

@@ -11,6 +11,41 @@ final class QuotaStorageTests: XCTestCase {
         value.accountScope = scope
         return value
     }
+    func testScheduledPruningMatchesEveryTickOnUnsortedAndReplacedHistories() throws {
+        let day = 86400.0, week = 7 * day
+        let origin = epoch.addingTimeInterval(0.125)
+        let points = [day, 0, 2 * day].map { QuotaPoint(timestamp: origin.addingTimeInterval($0), remaining: 50) }
+        let cycles = [
+            QuotaCycle(id: "empty", bucketName: nil, startedAt: origin, resetsAt: origin.addingTimeInterval(week), points: []),
+            QuotaCycle(id: "short", bucketName: nil, startedAt: origin, resetsAt: origin.addingTimeInterval(day), points: points),
+            QuotaCycle(id: "later", bucketName: nil, startedAt: origin, resetsAt: origin.addingTimeInterval(week * 2), points: points)
+        ]
+        let data = try JSONEncoder().encode(["cycles": cycles])
+        var original = try JSONDecoder().decode(QuotaCycleHistory.self, from: data)
+        var scheduled = original, schedule = scheduled.pruningSchedule
+        func tick(_ offset: Double, line: UInt = #line) {
+            let date = origin.addingTimeInterval(offset), before = original
+            original.prune(at: date)
+            XCTAssertEqual(schedule.isDue(at: date), before != original, line: line)
+            if schedule.isDue(at: date) {
+                scheduled.prune(at: date)
+                schedule = scheduled.pruningSchedule
+            }
+            XCTAssertEqual(scheduled, original, line: line)
+        }
+        for offset in [0, 0, day - 0.01, day, week, week + 0.001, week - day, week + day,
+                       week + day + 1, week + 2 * day + 1, week * 2] { tick(offset) }
+        for reading in [try snapshot(0), try snapshot(40, remaining: 95, reset: week + 30),
+                        try snapshot(90, remaining: 99, scope: "other", reset: week + 90)] {
+            original.record(reading)
+            scheduled.record(reading)
+            schedule = scheduled.pruningSchedule
+            tick(100)
+        }
+        tick(week + 89.875)
+        tick(week + 100)
+    }
+
     func testFrequentReadingsKeepEndpointsAndOnlyCoarseHistory() throws {
         var history = QuotaCycleHistory()
         for seconds in stride(from: 0, through: 604_770, by: 30) {
@@ -91,6 +126,26 @@ final class QuotaStorageTests: XCTestCase {
         let restored = try XCTUnwrap(cache.load(home: home, accountScope: "other-account", now: epoch.addingTimeInterval(90)))
         XCTAssertEqual(restored.1.cycles[0].points.count, 1)
         XCTAssertEqual(restored.1.cycles[0].points[0].remaining, 70)
+    }
+    /// A local app that is closed cannot name its account, so its last saved
+    /// reading comes back whatever the account, for a week at most.
+    func testLatestReadingRestoresWhateverAccountWithinItsAge() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let home = URL(fileURLWithPath: "/synthetic-home")
+        let store = QuotaHistoryStore(directory: directory), injected = QuotaCycleCache(directory: directory, files: TestFileSystem())
+        let none = await store.restoreLatest(home: home, now: epoch)
+        XCTAssertNil(none)
+        var history = QuotaCycleHistory()
+        let reading = try snapshot(60, remaining: 70, scope: "other-account"); history.record(reading)
+        let saved = await store.save(home: home, snapshot: reading, history: history, now: reading.capturedAt)
+        XCTAssertTrue(saved)
+        let latest = await store.restoreLatest(home: home, now: epoch.addingTimeInterval(3600))
+        XCTAssertEqual(latest?.0, reading); XCTAssertEqual(latest?.1.accountScope, "other-account")
+        XCTAssertEqual(injected.loadLatest(home: home, now: epoch.addingTimeInterval(3600))?.0, reading)
+        XCTAssertNil(injected.loadLatest(home: URL(fileURLWithPath: "/other-home"), now: epoch))
+        let expired = await store.restoreLatest(home: home, now: reading.capturedAt.addingTimeInterval(8 * 86400))
+        XCTAssertNil(expired, "A reading older than a week is not shown")
     }
     func testLegacyFineHistoryLoadsAsBoundedCoarseCurveWithoutWriting() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

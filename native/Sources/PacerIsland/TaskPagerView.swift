@@ -8,29 +8,40 @@ struct TaskPagerView: View {
     /// The task list opens the panel and carries its buttons after the page controls.
     var actions = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var page = 0
+    @State private var page: Int?
     @State private var direction: CGFloat = 1
     private var rowHeight: CGFloat { TaskRowView.height(model.panelOptions.rowStyle) }
     private let rowSpacing: CGFloat = 2
 
     private var tasks: [SessionActivity] { model.taskPresentation.visibleActivities }
     private var pagination: TaskPagination { model.taskPresentation.pagination }
-    private var currentPage: Int { pagination.clampedPage(page) }
+    private var currentPage: Int { pagination.clampedPage(page ?? model.alertTaskPage ?? 0) }
     private var pageRows: [ActivityTaskRowPresentation] { Array(model.taskPresentation.rows[pagination.range(on: currentPage)]) }
+    /// Every page keeps a full page's height; a page whose Claude tasks list
+    /// Codex for Claude runs grows by their lines.
     private var pageHeight: CGFloat {
-        CGFloat(pagination.rowCapacity) * rowHeight + CGFloat(max(0, pagination.rowCapacity - 1)) * rowSpacing
+        let full = CGFloat(pagination.rowCapacity) * rowHeight + CGFloat(max(0, pagination.rowCapacity - 1)) * rowSpacing
+        let rows = pageRows
+        return max(full, rows.map(height).reduce(0, +) + CGFloat(max(0, rows.count - 1)) * rowSpacing)
+    }
+    private func height(_ row: ActivityTaskRowPresentation) -> CGFloat {
+        rowHeight + subagentHeight(row) + DelegationList.height(row.delegations.count, folded: row.foldedDelegations != nil)
+    }
+    /// A task's subagent lines show with its subagents field.
+    private func subagentHeight(_ row: ActivityTaskRowPresentation) -> CGFloat {
+        model.panelOptions.shows(.subagents) ? SubagentList.height(row.subagentLines.count, folded: row.foldedSubagents != nil) : 0
     }
 
-    var header: some View {
+    func header(on currentPage: Int) -> some View {
         IslandSectionHeader(title: L10n.text("layout.group.tasks", language: language), detail: model.taskPresentation.taskCountText) {
             if pagination.isPaginated {
                 HStack(spacing: 2) {
-                    pageButton(delta: -1, symbol: "chevron.left", title: L10n.text("activity.previous_page"))
+                    pageButton(delta: -1, enabled: currentPage > 0, symbol: "chevron.left", title: L10n.text("activity.previous_page"))
                     Text("\(currentPage + 1) / \(pagination.pageCount)")
                         .font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundStyle(PacerPalette.secondary)
                         .frame(minWidth: 30)
                         .accessibilityLabel(L10n.text("activity.page_number", currentPage + 1, pagination.pageCount))
-                    pageButton(delta: 1, symbol: "chevron.right", title: L10n.text("activity.next_page"))
+                    pageButton(delta: 1, enabled: currentPage + 1 < pagination.pageCount, symbol: "chevron.right", title: L10n.text("activity.next_page"))
                 }
                 if actions {
                     Rectangle().fill(PacerPalette.hairline).frame(width: 1, height: 14).padding(.horizontal, 4).accessibilityHidden(true)
@@ -44,7 +55,7 @@ struct TaskPagerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            header
+            header(on: currentPage)
             ForEach(model.progressGuideHints, id: \.provider) { hint in
                 ProgressGuideHint(text: hint.summary, language: language,
                                   open: { model.openSettings(for: hint.provider) },
@@ -54,12 +65,24 @@ struct TaskPagerView: View {
                 VStack(spacing: rowSpacing) {
                     ForEach(pageRows, id: \.activity.id) { row in
                         let activity = row.activity
-                        TaskRowView(presentation: row, group: model.taskGroup(for: activity), now: model.now,
-                            enabled: model.canOpen(activity), accent: model.taskAccent,
-                            costHelp: model.deepseekCostHelp(activity), options: model.panelOptions) {
-                                model.open(activity)
+                        VStack(spacing: 0) {
+                            TaskRowView(presentation: row, group: model.taskGroup(for: activity), now: model.now,
+                                enabled: model.canOpen(activity), accent: model.taskAccent,
+                                costHelp: model.deepseekCostHelp(activity), options: model.panelOptions) {
+                                    model.open(activity)
+                                }
+                                .frame(height: rowHeight)
+                            if subagentHeight(row) > 0 {
+                                SubagentList(lines: row.subagentLines, folded: row.foldedSubagents, enabled: model.canOpen(activity),
+                                             open: { model.open(activity) })
                             }
-                            .frame(height: rowHeight)
+                            if !row.delegations.isEmpty || row.foldedDelegations != nil {
+                                DelegationList(rows: row.delegations, folded: row.foldedDelegations, enabled: model.canOpen(activity),
+                                               open: { model.open(activity) }, stop: { run in Task { await model.stopDelegation(run) } })
+                            }
+                        }
+                        .frame(height: height(row), alignment: .top)
+                        .id(activity.id)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -80,13 +103,15 @@ struct TaskPagerView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel(pagination.isPaginated ? L10n.text("activity.page_region") : L10n.text("activity.task_list"))
         }
+        .onChange(of: model.alertTaskID) { _, target in
+            if target != nil { page = nil }
+        }
         .onChange(of: tasks.map(\.id)) { _, _ in
-            page = pagination.clampedPage(page)
+            if let page { self.page = pagination.clampedPage(page) }
         }
     }
 
-    private func pageButton(delta: Int, symbol: String, title: String) -> some View {
-        let enabled = delta < 0 ? currentPage > 0 : currentPage + 1 < pagination.pageCount
+    private func pageButton(delta: Int, enabled: Bool, symbol: String, title: String) -> some View {
         return Button { changePage(delta) } label: {
             Image(systemName: symbol)
                 .font(.system(size: 10, weight: .semibold))

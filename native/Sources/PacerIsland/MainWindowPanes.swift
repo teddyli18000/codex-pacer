@@ -2,6 +2,26 @@ import AppKit
 import PacerCore
 import SwiftUI
 
+/// The hook update is offered only on the two Settings pages that describe Codex tracking.
+struct CodexCompactionHint: View {
+    let model: IslandModel
+
+    init?(model: IslandModel, pane: SettingsPane) {
+        guard pane == .overview || pane == .codex, model.codexHookUpdateAvailable else { return nil }
+        self.model = model
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(L10n.text("codex.hooks.update_hint"))
+                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(L10n.text("codex.hooks.update")) { model.updateCodexHooks() }
+                .buttonStyle(.main).fixedSize()
+        }
+    }
+}
+
 /// Something on Overview that needs the user, with the one action that fixes it.
 struct OverviewAttention: Identifiable {
     let id: String
@@ -46,6 +66,7 @@ struct OverviewPane: View {
                     }
                 }
             }
+            if let hint = CodexCompactionHint(model: model, pane: .overview) { MainCard { hint } }
             tasksCard
         }
     }
@@ -218,6 +239,10 @@ struct HistoryPane: View {
                 MainCard { CardRow(title: L10n.text("provider.none_enabled")) }
             }
         }
+        .onAppear {
+            // The panel's reset capsule: Codex with its deadlines showing.
+            if model.takeResetExpiryRequest(), quotaProviders.contains(.codex) { chosen = .codex; showsResetExpiryDetails = true }
+        }
     }
 
     private func chip(_ provider: AgentProvider, selected: Bool) -> some View {
@@ -259,11 +284,19 @@ struct HistoryPane: View {
             if let error = presentation.errorText {
                 Text(error).font(.system(size: 12)).foregroundStyle(MainPalette.attention).fixedSize(horizontal: false, vertical: true)
             }
-            if let snapshot = model.providerQuota(provider) {
-                if let cycle = model.providerCurrentCycle(provider) {
+            if let snapshot = model.fullQuota(provider) {
+                let cycles = provider.quotaGroups != nil ? snapshot.windows.compactMap {
+                    model.providerHistory(provider).currentCycle(for: $0, at: model.now)
+                } : [model.providerCurrentCycle(provider)].compactMap { $0 }
+                ForEach(cycles) { cycle in
+                    if provider.quotaGroups != nil,
+                       let group = presentation.buckets.first(where: { $0.windows.contains { $0.id == cycle.id } })?.title {
+                        Text(group).font(.system(size: 12, weight: .medium))
+                    }
                     QuotaCycleChart(data: QuotaChartData(cycle: cycle, resetCredits: snapshot.resetCredits, now: model.now),
                         accent: provider.tint, referenceColor: .primary).equatable().padding(.vertical, 4)
-                } else if let placeholder = presentation.placeholder {
+                }
+                if cycles.isEmpty, let placeholder = presentation.placeholder {
                     Text(placeholder).font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 if presentation.account != nil {
@@ -280,7 +313,8 @@ struct HistoryPane: View {
                                     Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                                 }
                                 ForEach(bucket.windows, id: \.id) { window in
-                                    QuotaWindowView(reading: window, accent: provider.tint, secondary: .secondary, referenceColor: .primary)
+                                    QuotaWindowView(reading: window, accent: provider.tint, secondary: .secondary, referenceColor: .primary,
+                                        showsTiming: snapshot.windows.first { $0.id == window.id }?.resetsAt != nil)
                                 }
                             }
                         }
@@ -341,8 +375,11 @@ struct ProviderQuotaRow: View {
 
     var body: some View {
         let error = model.providerQuotaError(provider)
-        CardRow(title: L10n.text("main.quota")) {
-            if let error {
+        CardRow(title: L10n.text("provider.usage")) {
+            if signedOut {
+                // The Account row above says to sign in; the read's own message would repeat it.
+                Text("—").font(.system(size: 12.5)).foregroundStyle(.secondary)
+            } else if let error {
                 Text(error).font(.system(size: 12.5)).foregroundStyle(MainPalette.attention).lineLimit(1).truncationMode(.tail).help(error)
                 Button(L10n.text("connections.retry")) { model.retryQuotaConnection(for: provider) }
                     .buttonStyle(.main).disabled(model.providerRefreshing(provider))
@@ -353,36 +390,49 @@ struct ProviderQuotaRow: View {
         }
     }
 
+    private var signedOut: Bool {
+        switch provider {
+        case .codex: model.codexAccount == .signedOut
+        case .claude: model.claudeConnectionNeeded || model.claudeNeedsOrganizationSelection
+        default: false
+        }
+    }
+
     private var summary: String {
-        let parts = [QuotaDashboardPresentation.Period.fiveHour, .weekly].compactMap { period -> String? in
+        var parts = [QuotaDashboardPresentation.Period.fiveHour, .weekly].compactMap { period -> String? in
             let reading = model.dashboardQuota(provider: provider, period: period).at(model.now)
             guard reading.fraction != nil else { return nil }
             return L10n.text(period == .fiveHour ? "main.quota.left_5h" : "main.quota.left_7d", reading.valueText)
         }
-        return parts.isEmpty ? model.providerFreshnessText(provider) : parts.joined(separator: " · ")
+        if parts.isEmpty { return model.providerFreshnessText(provider) }
+        if provider == .codex {
+            parts.append(QuotaDashboardPresentation.freshness(snapshot: model.providerQuota(provider), window: nil, now: model.now))
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
-/// Each event in a row, with where it reminds you in two columns. The
-/// collapsed bar's warnings are chosen here. System notifications still follow
-/// their one switch (and DeepSeek's, its warning), so that column only shows
-/// the result until per-event notifications exist.
+/// Task alerts first: a task ending or needing you can pop up, sound and post
+/// a system notification, each with its own switch. Below, each warning in a
+/// row with where it reminds you in two columns; the collapsed bar's warnings
+/// are chosen here. System notifications follow their one switch (and
+/// DeepSeek's, its warning), so that column only shows the result.
 struct SettingsNotificationsPane: View {
     @ObservedObject var model: IslandModel
     @ObservedObject var notificationPreference: SystemNotificationPreference
-    @Binding var layout: CompactIslandLayout
+    @Binding var layout: CompactBarConfiguration
     @Binding var lowBalance: Double?
     @Binding var spikeLimit: Double?
     let providers: [AgentProvider]
     let openDeepSeek: () -> Void
     /// Each credits module's reminder choices.
     var credits: (AgentProvider) -> Binding<HarnessCreditsSettings> = { _ in .constant(.default) }
-    /// Keep Ended Tasks moved to the task list's settings.
-    let openTaskList: () -> Void
+    /// How long ended tasks stay listed.
+    @Binding var retention: Int
     private static let column: CGFloat = 76
 
     private enum Cell {
-        case always, none
+        case none
         case choice(Binding<Bool>, String)
         case follows(Bool, String)
     }
@@ -391,30 +441,50 @@ struct SettingsNotificationsPane: View {
     private var quotaModules: Bool { providers.contains { HarnessRegistry.descriptor(for: $0)?.hasQuotaWindows == true } }
 
     var body: some View {
-        MainCard {
-            CardToggle(title: L10n.text("settings.system_notifications"), isOn: Binding(get: { notificationPreference.enabled },
-                set: { notificationPreference.setEnabled($0) }))
+        MainCard(title: L10n.text("main.notify.group.task_events")) {
+            CardToggle(title: L10n.text("show_expand.popups"), info: L10n.text("show_expand.popups_info"),
+                       isOn: $model.islandAlertPopups)
+            CardToggle(title: L10n.text("main.notify.alert_sound"), info: L10n.text("main.notify.alert_sound_info"),
+                       isOn: $model.taskAlertSound)
+            if model.taskAlertSound {
+                let title = L10n.text("main.notify.sound")
+                CardRow(title: title) {
+                    OutlineMenu(title: title, selection: Binding(get: { model.taskAlertSoundName }, set: model.selectTaskAlertSound),
+                                options: MacTaskAlertSound.names.map { ($0, $0) }, reselectsCurrent: true)
+                }
+            }
+            CardToggle(title: L10n.text("settings.system_notifications"), info: L10n.text("settings.system_notifications_detail"),
+                       isOn: Binding(get: { notificationPreference.enabled }, set: { notificationPreference.setEnabled($0) }))
             if notificationPreference.denied {
                 Text(L10n.text("settings.notification_denied")).font(.system(size: 12)).foregroundStyle(MainPalette.attention)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-        MainCard(title: L10n.text("main.notify.group.tasks"), titleTrailing: AnyView(columns)) {
-            row(L10n.text("main.notify.reply"), bar: .always, system: .follows(system, L10n.text("main.notify.reply")))
-            row(L10n.text("main.notify.end"), bar: .always, system: .follows(system, L10n.text("main.notify.end")))
+            CardPicker(title: L10n.text("reminders.retention"), selection: $retention, options: [
+                (5, L10n.text("settings.five_minutes")), (15, L10n.text("settings.fifteen_minutes")),
+                (30, L10n.text("settings.thirty_minutes")), (60, L10n.text("settings.one_hour")),
+                (240, L10n.text("settings.four_hours")), (0, L10n.text("settings.until_clicked"))])
         }
         if quotaModules {
-            MainCard(title: L10n.text("main.notify.group.quota")) {
+            MainCard(title: L10n.text("main.notify.group.quota"), titleTrailing: AnyView(columns)) {
                 row(CompactIslandLayout.Warning.fiveHour.label, note: L10n.text("main.notify.low_quota_note"),
                     bar: choice(.fiveHour), system: .follows(system, CompactIslandLayout.Warning.fiveHour.label))
                 row(CompactIslandLayout.Warning.quotaDelay.label, bar: choice(.quotaDelay), system: .none)
+            }
+            // Codex's banked resets: the bar warning, the notification that follows it and how many days ahead count.
+            if providers.contains(.codex) {
+                MainCard {
+                    row(L10n.text("main.notify.reset_expiry"), note: L10n.text("main.notify.reset_expiry_note"),
+                        bar: choice(.resetExpiry), system: follows(.resetExpiry))
+                    CardRow(title: L10n.text("main.notify.reset_lead"), info: L10n.text("main.notify.reset_lead_info")) { resetLeadField }
+                }
             }
             MainCard(title: L10n.text("main.pane.remote")) {
                 row(CompactIslandLayout.Warning.ssh.label, bar: choice(.ssh), system: .none)
             }
         }
         if providers.contains(.deepseek) {
-            MainCard(title: AgentProvider.deepseek.displayName, footer: L10n.text("main.notify.deepseek_one")) {
+            MainCard(title: AgentProvider.deepseek.displayName, footer: L10n.text("main.notify.deepseek_one"),
+                     titleTrailing: quotaModules ? nil : AnyView(columns)) {
                 row(L10n.text("main.notify.low_balance"),
                     field: amountField($lowBalance, label: L10n.text("reminders.low_balance"), automatic: model.deepseekAutomaticLowLine),
                     bar: choice(.lowBalance), system: follows(.lowBalance))
@@ -438,14 +508,9 @@ struct SettingsNotificationsPane: View {
             }
         }
         if !creditModules.isEmpty {
-            MainCard {
+            MainCard(titleTrailing: quotaModules || providers.contains(.deepseek) ? nil : AnyView(columns)) {
                 row(L10n.text("main.notify.low_credits"), note: L10n.text("main.notify.low_credits_note"),
                     bar: choice(.lowCredits), system: follows(.lowCredits))
-            }
-        }
-        MainCard {
-            CardRow(title: L10n.text("main.notifications.retention_moved")) {
-                Button(L10n.text("main.panel.open"), action: openTaskList).buttonStyle(.main)
             }
         }
     }
@@ -477,8 +542,6 @@ struct SettingsNotificationsPane: View {
 
     @ViewBuilder private func cell(_ cell: Cell) -> some View {
         switch cell {
-        case .always:
-            Text(L10n.text("main.notify.always")).font(.system(size: 12)).foregroundStyle(.secondary)
         case .none:
             Text("—").foregroundStyle(.tertiary).accessibilityLabel(L10n.text("main.notify.unavailable"))
         case .choice(let binding, let label):
@@ -504,14 +567,7 @@ struct SettingsNotificationsPane: View {
     /// from the bar, so this checkbox alone decides what shows.
     private func warningBinding(_ warning: CompactIslandLayout.Warning) -> Binding<Bool> {
         Binding(get: { layout.warnings.contains(warning) && layout.components.contains(.warnings) },
-            set: { on in
-                if on, !layout.components.contains(.warnings) {
-                    // A removed slot comes back with only the warning just chosen.
-                    layout.warnings = [warning]
-                    layout.move(.warnings, to: .trailing, before: layout.trailing.first)
-                } else if on { layout.warnings.insert(warning) }
-                else { layout.warnings.remove(warning) }
-            })
+            set: { layout.setWarning(warning, on: $0) })
     }
 
     /// An empty field follows the rules; its placeholder shows the amount they give now.
@@ -546,6 +602,18 @@ struct SettingsNotificationsPane: View {
         .font(.system(size: 12))
     }
 
+    private var resetLeadField: some View {
+        let range = ResetExpiryReminder.leadDayRange
+        return HStack(spacing: 6) {
+            TextField(L10n.text("main.notify.reset_lead"), value: Binding(get: { model.resetExpiryLeadDays }, set: { value in
+                model.setResetExpiryLeadDays(min(range.upperBound, max(range.lowerBound, value)))
+            }), format: .number)
+                .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 44).labelsHidden()
+            Text(L10n.text("credits.reminder.days_within")).foregroundStyle(.secondary)
+        }
+        .font(.system(size: 12))
+    }
+
     private func amountField(_ value: Binding<Double?>, label: String, automatic: Double) -> some View {
         let shown = automatic.rounded() == automatic || automatic >= 100 ? String(Int(automatic.rounded())) : String(format: "%.1f", automatic)
         return HStack(spacing: 3) {
@@ -558,23 +626,28 @@ struct SettingsNotificationsPane: View {
     }
 }
 
-/// About Pacer: the version card with updates, then What's New or Help.
+/// About Pacer: What's New under the version card with updates, or Help.
+/// A check under way, an update to install or a check that failed opens What's New.
 struct SettingsAboutPane: View {
     @ObservedObject var updater: AppUpdater
     @Binding var automaticallyChecks: Bool
     @ObservedObject var launchAtLogin: LaunchAtLoginPreference
     let onShowWelcome: () -> Void
     /// Turns the window to the page a highlight introduces.
-    let openPane: (SettingsPane) -> Void
+    let openPane: (SettingsDestination) -> Void
     @State private var tab = AboutTab.load()
 
     var body: some View {
-        UpdateSettingsView(updater: updater, automaticallyChecks: $automaticallyChecks)
         MainSegmented(options: AboutTab.allCases.map { ($0, $0.title) }, selection: $tab, label: L10n.text("main.pane.about"))
             .onChange(of: tab) { _, value in UserDefaults.standard.set(value.rawValue, forKey: AboutTab.defaultsKey) }
+            .onAppear { if AboutTab.showsUpdate(updater.flow) { tab = .whatsNew } }
+            .onChange(of: updater.flow) { old, new in if AboutTab.turnsToWhatsNew(from: old, to: new) { tab = .whatsNew } }
         switch tab {
-        case .whatsNew: SettingsWhatsNewPane(launchAtLogin: launchAtLogin, openPane: openPane)
-        case .help: SettingsHelpPane(onShowWelcome: onShowWelcome)
+        case .whatsNew:
+            // The version and its update check sit with the release notes, so Help fits without scrolling.
+            UpdateSettingsView(updater: updater, automaticallyChecks: $automaticallyChecks)
+            SettingsWhatsNewPane(launchAtLogin: launchAtLogin, openPane: openPane)
+        case .help: SettingsHelpPane(onShowWelcome: onShowWelcome, openPane: openPane)
         }
     }
 }

@@ -31,6 +31,21 @@ final class ClaudeHostTrackingTests: XCTestCase {
         }
     }
 
+    func testRefilterStillPrunesAnExistingHostForAProviderWithoutTargets() async throws {
+        let fixture = try fixture(claudeEnabled: false)
+        defer { removeTestDefaults(fixture.domain) }
+        let model = fixture.model, provider = AgentProvider.deepseek
+        let session = "019a0000-0000-7000-8000-0000000000e0"
+        model.refilterEmbeddedSessions()
+        XCTAssertNil(model.hostApplications[provider])
+
+        model.recordHostApplications([session: terminal], provider: provider)
+        XCTAssertEqual(model.hostApplications[provider]?[session], terminal)
+        model.refilterEmbeddedSessions()
+        XCTAssertEqual(model.hostApplications[provider], [:])
+        await model.shutdown()
+    }
+
     func testSleepAndShutdownReleaseHostScansAndRejectTheirLateResults() async throws {
         // DeepSeek Harness is never embedded, so it has no host scans.
         for provider in [AgentProvider.codex, .claude] {
@@ -52,7 +67,7 @@ final class ClaudeHostTrackingTests: XCTestCase {
             model.trackHostApplications(for: provider, now: Date().addingTimeInterval(3))
             var count = await scans.count()
             XCTAssertEqual(count, 1, "Sleep must not start a replacement scan")
-            model.resumeAfterSleep()
+            await model.resumeAfterSleep()
             try await waitUntil { await scans.count() == 2 }
 
             await scans.finish(1, with: [session: zotero])

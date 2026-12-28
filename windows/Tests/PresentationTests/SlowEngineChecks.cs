@@ -21,15 +21,93 @@ internal static class SlowEngineChecks
         void Reply(object data) { lock (Console.Out) { Console.WriteLine(JsonSerializer.Serialize(data)); Console.Out.Flush(); } }
         Reply(new { protocolVersion = 1, type = "hello", engine = "PacerEngine" });
         int requests = 0, replies = 0;
+        int sequence = 0;
         var releaseLateReplies = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var sentLateReply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         void ReplyCounts(string id) => Reply(new { protocolVersion = 1, type = "result", id, ok = true,
             value = new { requests = Volatile.Read(ref requests), replies = Volatile.Read(ref replies) } });
+        using var alertNotifications = mode == "alert" ? new AlertNotificationListener() : null;
+        int alertFixtureCommands = 0;
+        string? prepared = null, completed = null, alertTask = null;
+        int hookUpdates = 0;
+        string? pendingHookUpdate = null;
+        JsonElement hookModules = default;
+        void PublishHooks(object hooks) => Reply(new { protocolVersion = 1, type = "snapshot", sequence = ++sequence, demo = true,
+            tasks = Array.Empty<object>(), requests = Array.Empty<object>(), sources = Array.Empty<object>(),
+            quota = Array.Empty<object>(), notices = Array.Empty<object>(), modules = hookModules, codexHooks = hooks });
         while (Console.ReadLine() is { } line)
         {
             using var json = JsonDocument.Parse(line); string id = json.RootElement.GetProperty("id").GetString()!;
             string method = json.RootElement.GetProperty("method").GetString()!;
-            if (method is "projectCompactBar" or "layoutQuotaChart" or "validatePreferences")
+            if (alertNotifications != null && method != "taskbarCommandCount") alertFixtureCommands++;
+            if (alertNotifications != null && method == "taskbarCommandCount")
+                Reply(new { protocolVersion = 1, type = "result", id, ok = true, value = alertFixtureCommands });
+            else if (alertNotifications != null && method == "listenForAlertNotifications")
+            {
+                var subscription = alertNotifications.Subscribe(new IntPtr(json.RootElement.GetProperty("params").GetProperty("window").GetInt64()));
+                Reply(new { protocolVersion = 1, type = "result", id, ok = true, value = subscription });
+            }
+            else if (alertNotifications != null && method == "nextAlertNotification")
+                Reply(new { protocolVersion = 1, type = "result", id, ok = true, value = alertNotifications.Next() });
+            else if (alertNotifications != null && method == "stopAlertNotifications")
+            {
+                alertNotifications.Dispose();
+                Reply(new { protocolVersion = 1, type = "result", id, ok = true, value = alertNotifications.Count });
+            }
+            else if (mode == "alert" && method == "setAlertTask")
+            {
+                alertTask = json.RootElement.GetProperty("params").TryGetProperty("id", out var task) ? task.GetString() : null;
+                ReplyCounts(id);
+            }
+            else if (mode == "alert" && method == "prepareActivityOpen")
+            {
+                prepared = json.RootElement.GetProperty("params").GetProperty("context").GetString();
+                Reply(new { protocolVersion = 1, type = "result", id, ok = true, value = new { context = prepared, provider = "codex", kind = "demo" } });
+            }
+            else if (mode == "alert" && method == "completeActivityOpen")
+            {
+                completed = json.RootElement.GetProperty("params").GetProperty("context").GetString();
+                ReplyCounts(id);
+            }
+            else if (mode == "alert" && method == "alertOpenRequests")
+                Reply(new { protocolVersion = 1, type = "result", id, ok = true, value = new { prepared, completed, alertTask, notifications = alertNotifications!.Count } });
+            else if (mode == "moduleLibrary" && method == "setModules")
+            {
+                Reply(new { protocolVersion = 1, type = "snapshot", sequence = ++sequence, demo = true,
+                    tasks = Array.Empty<object>(), requests = Array.Empty<object>(), sources = Array.Empty<object>(),
+                    quota = Array.Empty<object>(), notices = Array.Empty<object>(), modules = json.RootElement.GetProperty("params") });
+                ReplyCounts(id);
+            }
+            else if (mode == "compactionHints" && method == "setHooks")
+            {
+                var data = json.RootElement.GetProperty("params");
+                hookModules = data.GetProperty("modules").Clone();
+                PublishHooks(data.GetProperty("hooks"));
+                ReplyCounts(id);
+            }
+            else if (mode == "compactionHints" && method == "updateCodexHooks")
+            {
+                hookUpdates++;
+                pendingHookUpdate = id;
+            }
+            // Hold the reply so the UI can switch panes with the update in flight.
+            else if (mode == "compactionHints" && method == "finishHookUpdate" && pendingHookUpdate != null)
+            {
+                if (json.RootElement.GetProperty("params").GetProperty("reject").GetBoolean())
+                    Reply(new { protocolVersion = 1, type = "error", id = pendingHookUpdate, code = "codexHooksUnavailable" });
+                else
+                {
+                    ReplyCounts(pendingHookUpdate);
+                    PublishHooks(new { state = "needsApproval", pending = 9, opensSettings = true, updateAvailable = false });
+                }
+                pendingHookUpdate = null;
+                ReplyCounts(id);
+            }
+            else if (mode == "compactionHints" && method == "inspectHookUpdates")
+                Reply(new { protocolVersion = 1, type = "result", id, ok = true, value = hookUpdates });
+            else if (mode == "compactionHints" && method == "inspectCodexSource")
+                Reply(new { protocolVersion = 1, type = "result", id, ok = true, value = new { candidates = Array.Empty<object>(), executable = "", home = "", effectiveHome = "", historyTitle = "" } });
+            else if (method is "projectCompactBar" or "layoutQuotaChart" or "validatePreferences")
             {
                 requests++;
                 if (mode == "exit") return 0;

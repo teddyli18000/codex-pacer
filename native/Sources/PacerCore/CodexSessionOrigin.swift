@@ -7,7 +7,12 @@ import Foundation
 public struct CodexSessionOrigin: Equatable, Sendable {
     public let embedded: Bool
     public let ignored: Bool
-    public init(embedded: Bool, ignored: Bool) { self.embedded = embedded; self.ignored = ignored }
+    /// Started by Codex for Claude (`ClaudeCodexDelegation.originator`): shown
+    /// only under the Claude task whose ledger names it.
+    public let delegated: Bool
+    public init(embedded: Bool, ignored: Bool, delegated: Bool = false) {
+        self.embedded = embedded; self.ignored = ignored; self.delegated = delegated
+    }
     public static let officialClients = ["Codex Desktop", "codex_cli_rs", "codex-tui", "codex_vscode",
                                          "codex_exec", "codex_atlas", "codex_chatgpt_desktop"]
 
@@ -22,21 +27,25 @@ public struct CodexSessionOrigin: Equatable, Sendable {
         // Its Codex ACP adapter ignores ephemeral, so these rollouts exist.
         let translation = parts.suffix(2).map(String.init) == ["zotero-chat", "translate"]
         let catalog = parts.last?.hasPrefix("zotero-chat-catalog.") == true
-        return Self(embedded: embedded, ignored: embedded && (translation || catalog))
+        return Self(embedded: embedded, ignored: embedded && (translation || catalog), delegated: originator == ClaudeCodexDelegation.originator)
     }
 
     static func sanitized(_ values: [String: Any]) -> Self? {
         if let originator = values["originator"] as? String { return classify(originator: originator, cwd: values["cwd"] as? String) }
         if let embedded = values["embedded"] as? Bool, let ignored = values["ignoredSession"] as? Bool {
-            return Self(embedded: embedded, ignored: ignored)
+            return Self(embedded: embedded, ignored: ignored, delegated: values["delegated"] as? Bool == true)
         }
         return classify(originator: values["originator"] as? String, cwd: values["cwd"] as? String)
     }
 
     /// Resolve descendants against their current parent, without changing the
     /// reader's baseline. Provider and host-qualified IDs prevent cross-talk.
+    /// One thread can have several rollouts, such as before and after a revert
+    /// (#259): the most recently observed one is the thread, once.
     public static func inheriting(_ values: [SessionActivity]) -> [SessionActivity] {
-        var result = Dictionary(values.map { ($0.canonicalized().id, $0) }, uniquingKeysWith: { _, latest in latest })
+        var result = Dictionary(values.map { ($0.canonicalID, $0) }, uniquingKeysWith: { old, new in
+            (new.lastObserved ?? .distantPast) >= (old.lastObserved ?? .distantPast) ? new : old
+        })
         for _ in 0..<64 {
             var changed = false
             for (id, value) in result where value.provider == .codex {
@@ -47,7 +56,11 @@ public struct CodexSessionOrigin: Equatable, Sendable {
             }
             if !changed { break }
         }
-        return values.compactMap { result[$0.canonicalized().id] }
+        var seen = Set<String>()
+        return values.compactMap { value in
+            let id = value.canonicalID
+            return seen.insert(id).inserted ? result[id] : nil
+        }
     }
 
     /// Generated from the same client list as the native policy. Both SSH
@@ -62,7 +75,12 @@ public struct CodexSessionOrigin: Equatable, Sendable {
         path=path.replace(chr(92),'/').lower() if windows else path
         parts=[v for v in path.split('/') if v]
         ignored=embedded and (parts[-2:]==['zotero-chat','translate'] or bool(parts and parts[-1].startswith('zotero-chat-catalog.')))
-        return {'embedded':embedded,'ignoredSession':ignored}
+        return {'embedded':embedded,'ignoredSession':ignored,'delegated':originator=='\(ClaudeCodexDelegation.originator)'}
+    def rollout_thread(stem):
+        # A reverted thread's rollout is <thread>_<rollout>; the thread comes first (CodexRolloutName).
+        s=stem.lower();parts=s[-73:].split('_')
+        if len(s)>=73 and len(parts)==2 and all(len(v)==36 and v.count('-')==4 for v in parts):return parts[0]
+        return s[-36:]
     """
 }
 
@@ -125,16 +143,18 @@ public struct CodexRolloutMetadata: Sendable {
 /// One lookup object per collector; no global profile or account cache.
 public final class CodexOriginLookup {
     private let home: URL
-    private var files: [URL] = []
+    private let now: () -> Date
+    private var filesBySuffix: [Substring: [URL]] = [:]
     private var scannedAt = Date.distantPast
     private var cache: [URL: (inode: UInt64, size: UInt64, modified: Date, value: CodexRolloutMetadata?)] = [:]
-    public init(home: URL) { self.home = home }
+    public convenience init(home: URL) { self.init(home: home, now: { Date() }) }
+    init(home: URL, now: @escaping () -> Date) { self.home = home; self.now = now }
     public func lookup(_ threadID: String) -> CodexRolloutMetadata? {
         lookup(threadID, visited: [])
     }
     private func lookup(_ threadID: String, visited: Set<String>) -> CodexRolloutMetadata? {
         guard UUID(uuidString: threadID) != nil, !visited.contains(threadID), visited.count < 64 else { return nil }
-        let now = Date()
+        let now = now()
         if now.timeIntervalSince(scannedAt) >= 2 {
             let formatter = DateFormatter(); formatter.dateFormat = "yyyy/MM/dd"; formatter.locale = Locale(identifier: "en_US_POSIX")
             var candidates = SessionIndex.files(home: home, limit: 256)
@@ -143,13 +163,24 @@ public final class CodexOriginLookup {
                 candidates += ((try? FileManager.default.contentsOfDirectory(at: directory,
                     includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []).filter { $0.pathExtension == "jsonl" }
             }
-            let dated = Set(candidates).map { url in
-                (url, (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+            // A lookup only compares stems ending in the same UUID. If the whole
+            // set fits, only duplicate suffixes need dates. Resolve them now so a
+            // later lookup (including a parent) sees the same two-second snapshot.
+            var window = Set(candidates)
+            if window.count > 512 {
+                let newest = Self.newestFirst(Array(window)).prefix(512)
+                filesBySuffix = Dictionary(grouping: newest, by: Self.suffix)
+                window = Set(newest)
+            } else {
+                filesBySuffix = Dictionary(grouping: window, by: Self.suffix).mapValues { group in
+                    group.count == 1 ? group : Self.newestFirst(group)
+                }
             }
-            files = dated.sorted { $0.1 == $1.1 ? $0.0.path < $1.0.path : $0.1 > $1.1 }.prefix(512).map(\.0)
-            scannedAt = now; cache = cache.filter { files.contains($0.key) }
+            scannedAt = now
+            cache = cache.filter { window.contains($0.key) }
         }
-        guard let file = files.first(where: { $0.deletingPathExtension().lastPathComponent.lowercased().hasSuffix(threadID.lowercased()) }),
+        let id = threadID.lowercased()
+        guard let file = filesBySuffix[id.suffix(36)]?.first(where: { $0.deletingPathExtension().lastPathComponent.lowercased().hasSuffix(id) }),
               let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
               let size = (attributes[.size] as? NSNumber)?.uint64Value, let modified = attributes[.modificationDate] as? Date else { return nil }
         let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
@@ -161,5 +192,16 @@ public final class CodexOriginLookup {
                 observedAt: owner.observedAt ?? value.observedAt, parentThreadID: parent)
         }
         return value
+    }
+
+    private static func suffix(_ file: URL) -> Substring {
+        file.deletingPathExtension().lastPathComponent.lowercased().suffix(36)
+    }
+
+    private static func newestFirst(_ urls: [URL]) -> [URL] {
+        let dated = urls.map { url in
+            (url, (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+        }
+        return dated.sorted { $0.1 == $1.1 ? $0.0.path < $1.0.path : $0.1 > $1.1 }.map(\.0)
     }
 }

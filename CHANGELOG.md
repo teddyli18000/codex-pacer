@@ -1,5 +1,113 @@
 # Changelog
 
+## 4.11.0
+
+- Mac and Windows: Choose **Menu Bar** on Mac or **Taskbar** on Windows in **Settings → Position & Expand**. Click a Pacer icon to see tasks and quota. Both start with **Separate Icons**. In **Settings → Layout**, choose what to show or switch to **One Icon** to save space.
+- Mac and Windows: Add **Quota** components in **Layout → Collapsed Bar**. With one service, the ring splits into the 5-hour window on top and the 7-day window below. With two, it compares them on an outer and inner ring. Choose rings, a number or both. The number can alternate between services or periods.
+- Mac and Windows: Turn on **Alert sound** in **Settings → Alerts & Notifications** to hear when a task ends or needs you. Choose a sound to preview it. It works even with pop-ups and system notifications turned off.
+- Mac and Windows: **Notifications** is now **Alerts & Notifications** and starts with pop-up alerts, alert sound, system notifications and how long ended tasks stay. **Position** and **Collapse & Expand** are now one page, **Position & Expand**.
+- Mac and Windows: Antigravity tasks from the `agy` command line and SSH hosts now appear alongside app tasks. Click a local `agy` task to return to its terminal. Manage hosts in **Remote**.
+- Mac and Windows: Pacer keeps running, waiting and recently active tasks in view even with a long history. This also fixes duplicate Claude Desktop rows that wouldn’t open for SSH tasks.
+- Mac and Windows: Codex tasks set to **Approve for Me** no longer ask for your approval after a large response, such as a generated image.
+- Mac and Windows: Progress rings keep updating after an unusually large request in a long conversation.
+- Mac and Windows: A short Codex Dot task can now play its alert sound even if it finishes just as Pacer starts tracking it.
+- Mac and Windows: Pacer uses less CPU in the background when tasks and quota stay the same.
+- Mac and Windows: Upgrading keeps quota rings for services you’ve turned off. If you turn off one service in a pair, the other stays visible. Turn it back on to see both again.
+- Mac and Windows: On a new install, the default layout follows the services you choose until you edit it. Updates keep your display mode.
+- Mac and Windows: New installs start with pop-up alerts and the alert sound on, and the welcome guide shows both switches. Updates keep your settings.
+- Mac: New installs start in **Menu Bar**. The default row shows the task badge, quota, warnings and output speed. Pacer uses less CPU while the dropdown is closed.
+- Mac: Menu bar icons dim on inactive displays. If a conversation fails to open, the dropdown reopens to show what went wrong. VoiceOver names the quota periods and the value shown.
+- Mac: Pacer remembers the island’s position when you switch displays or leave **Menu Bar** after a restart. You can again choose which WorkBuddy credit figure to show.
+- Windows: New installs start in **Free Move**. The island stays on top when another app rearranges windows ([#291](https://github.com/RyanZhangNTU/codex-pacer/issues/291)).
+- Windows: **Taskbar** icons follow Windows contrast settings and use the warnings you chose for the taskbar. Pacer remembers your new position when you leave **Taskbar** after a restart.
+- Windows: **Codex for Claude** follows Codex Desktop updates so a run can still use your chosen model.
+
+## 4.10.0
+
+- Mac and Windows: **Hide when collapsed**, in **Settings → Collapse & Expand**. With the island at the top center or against a screen edge, it tucks into a Mac’s notch or shrinks to a thin line. **When idle** keeps the bar while a task runs or a result is unread; **Always** hides it even then. The full bar comes back while a task needs your approval or reply. Rest the pointer on the line to open the panel, or click it if you use **On click**.
+- Mac and Windows: Pop-up alerts. When a task ends or needs your approval, reply or decision, the island briefly shows the task, its app, status, model, thinking level, speed and time, wherever the island sits. Point at the alert to pause it, rest on it to see the task in the panel, or click it to open the conversation. Turn alerts off in **Collapse & Expand** ([#321](https://github.com/RyanZhangNTU/codex-pacer/issues/321)).
+- Mac and Windows: Settings has new **Position**, **Collapse & Expand** and **Layout** pages. **Layout** switches between the collapsed bar and the expanded panel and remembers the one you used last.
+- Mac and Windows: **Collapse & Expand** opens with a short preview of what its settings do: where the island rests, how an alert pops up and how the panel opens. It follows your current settings.
+- Mac and Windows: When a Settings page or the sidebar continues below the window, its bottom edge fades and the scroll bar shows briefly. On Windows, Settings uses a Windows 11 style scroll bar that no longer covers the page.
+- Mac and Windows: A redesigned welcome guide shows how to read the collapsed bar and a task, then where the island sits and how it opens. Help is one card with four tabs: Reading the Bar, Reading a Task, Everyday Use and Claude Calls Codex. The version and the update check are under **What's New**.
+- Mac and Windows: Codex, Claude Code and Antigravity subagents show their own progress ring and context usage in the two-line task list.
+- Mac and Windows: Claude Code's context circle is full where Claude Code compacts the conversation, which you can change with `/autocompact`.
+- Mac and Windows: Codex for Claude also works for Claude Code on a monitored SSH host: install Codex there, sign in, and restart Claude Code. Several computers can use it on the same host, and the Remote page says when a host can't use it.
+- Mac and Windows: The task badge's ring shows average progress by default. A choice you already made is kept.
+- Mac and Windows: **Settings → Codex** shows when the usage was last read.
+- Mac and Windows: Claude cloud Projects start off on new installs. Existing settings are kept.
+- Mac and Windows: A slow or briefly unavailable network no longer shows a Codex quota error or dims its ring, and Codex task monitoring no longer shows "Setup failed" when nothing is wrong.
+- Mac and Windows: Pacer does less in the background when nothing changes. Reading the DeepSeek account balance or WorkBuddy credits no longer opens a hidden browser each time.
+- Mac and Windows: **Mark All as Read** also clears ended tasks that came back after Pacer restarted.
+- Mac and Windows: A Codex for Claude run with a question no longer shows "Reply needed" or sends a notification; the question goes to Claude.
+- Mac: A Codex task that stopped quietly no longer keeps showing as running while Codex runs in the background.
+- Windows: The island no longer falls behind other windows after the PC sits idle ([#291](https://github.com/RyanZhangNTU/codex-pacer/issues/291)).
+- Windows: The island no longer gets stuck under some full-screen apps.
+- Windows: Pacer no longer keeps a processor core busy after it starts on some PCs ([#327](https://github.com/RyanZhangNTU/codex-pacer/issues/327)).
+- Windows: Switches in the expanded panel's settings no longer flip back while a change is saved.
+
+## 4.9.0
+
+- Mac and Windows: Context usage. The circle in each task's icon fills as its conversation uses up its context, for Claude Code, Codex, DeepSeek, WorkBuddy and Antigravity, and ended tasks keep their last level. Turn it off in **Settings → Expanded Panel → Task List → Context usage**.
+- Mac and Windows: While a conversation compacts its context, its icon shows its own animation and the row says "Compacting context", also when you run `/compact` after a task has ended.
+- Mac and Windows: Codex: to see when it compacts, click **Update** where Settings offers it, then allow Pacer's hooks in Codex again. New setups get this directly.
+- Mac and Windows: Antigravity's quota stays after Antigravity quits, and Pacer shows the last reading when it starts while Antigravity is closed. If Antigravity is set to quit when its window closes, its page in Settings shows how to keep it running.
+- Mac and Windows: DeepSeek no longer shows as signed out after you sign in on the web ([#308](https://github.com/RyanZhangNTU/codex-pacer/issues/308)).
+
+## 4.8.0
+
+- Mac and Windows: Google Antigravity. Pacer follows Antigravity's tasks: what each one is doing, when it waits for your approval or answer, its subagents, the model and speed, and both quota pools (Gemini, and Claude and GPT). Choose which pool the island shows on Antigravity's page.
+- Mac and Windows: Antigravity's progress ring. Turn it on, paste the example sentence into a new Antigravity conversation, and when Antigravity asks, choose **Yes, and always allow**, then **Submit**. A small guide with a picture of that prompt opens by itself and shows where to click.
+- Mac and Windows: Subagents show under their task, each with its state, model, effort and speed. A finished subagent no longer counts as running, and its speed no longer adds to the task's.
+- Mac and Windows: The island can open with a click instead of on hover: **Settings → Expanded Panel → Expand → On click** ([#293](https://github.com/RyanZhangNTU/codex-pacer/issues/293)).
+- Mac and Windows: Turn monitoring on or off for each SSH host on the Remote page.
+- Mac and Windows: The Module Library lists the services found on this computer and the rest in two groups; what each one shows is behind its ⓘ.
+- Mac and Windows: A task that ended without a measured speed no longer says it is awaiting usage, and clicking its ending notice or opening its app clears it.
+
+## 4.7.0
+
+- Mac and Windows: Codex for Claude (Beta). Turn on **Claude calls Codex** in **Settings → Collaboration**, and Claude Code can hand a task, an investigation, a review or a fix to Codex through Pacer's `/pacer:codex` skill. Just ask Claude, for example "have Codex review this change", or type `/pacer:codex`; the trigger can be set to the command only.
+- Mac and Windows: Pacer starts Codex with your settings: model, reasoning effort and fast mode follow Codex or take your own choice, and file access, work location (the project or a separate worktree), standing instructions, Codex memories, runs at once and a quota floor sit under Advanced.
+- Mac and Windows: Each Codex run shows under the Claude task that started it, with its progress, speed, time and model; hover over a running one to stop it. A task shows up to three runs, always including the ones still running; older finished runs fold into one line. While Codex works, a green light runs around the task's ring in the collapsed bar.
+- Mac and Windows: When Claude's turn ends, Pacer clears the runs from Codex's history, so it keeps only your own chats. **Session records** can instead clear them after a set time or keep them.
+- Mac and Windows: The first time you open Collaboration, a short guide shows what happens in a looping demo and walks you through three steps that tick as you go. **How It Works** next to Pairs brings it back, and **Help → Collaboration** shows the same guide.
+- Mac and Windows: The light that runs along progress rings now moves smoothly.
+- Mac and Windows: A task waiting for its background work no longer shows its last speed.
+- Mac and Windows: Claude tasks no longer stay on "Writing a reply" after they finish.
+- Mac and Windows: Codex tasks no longer keep showing as running after Codex quits.
+- Mac and Windows: **Mark All as Read** and opening a task no longer leave some tasks behind.
+- Mac and Windows: Claude tasks started from scripts no longer keep running after they finish.
+
+## 4.6.2
+
+- Mac and Windows: In a Codex Desktop chat set to Approve for Me, a task no longer shows that it waits for your approval while Codex reviews the request itself. The alert used to appear for each such command and vanish a few seconds later.
+- Windows: A Codex chat that Codex's index records under an extended Windows path keeps its title instead of the project folder's name ([#276](https://github.com/RyanZhangNTU/codex-pacer/issues/276)).
+
+## 4.6.1
+
+- Mac and Windows: Local Codex tasks, their progress and approval requests show again after Codex 26.1117, which removed the connection Pacer read them from ([#275](https://github.com/RyanZhangNTU/codex-pacer/issues/275)). Pacer now follows Codex through Codex's own hooks, which you allow in Codex once.
+- Mac and Windows: After this update, and in the welcome guide for new users, two steps get Codex ready: update Codex if it's too old, then allow Pacer in Codex. **Open Codex** opens Codex's settings with a small guide beside them, and each step checks itself off when it's done. The update note opens only while the Codex module is on.
+- Mac and Windows: Every service page in Settings has the same layout: Status (task monitoring, account and usage), Display, usage settings where a service has them, and custom folders. Remote lists only SSH hosts and, on Windows, WSL; Codex's task tracking and Dot tasks moved to the Codex page.
+- Mac and Windows: If Codex runs tasks that Pacer doesn't hear about, the Codex page and the collapsed bar say so. The warning clears by itself once Pacer hears from Codex again.
+- Mac and Windows: A Codex that's too old asks you to update it, and Pacer checks again after Codex updates.
+- Mac and Windows: Remote Control is removed, because Codex 26.1117 no longer supports it.
+- Mac and Windows: SSH hosts added in Codex Desktop show their running tasks.
+- Mac and Windows: A Codex that quits or crashes in the middle of a task no longer leaves the task showing as running.
+
+## 4.6.0
+
+- Mac and Windows: Codex banked resets count down to their expiry. History shows how long until the next one expires and how long each deadline has left, in the attention color within three days ([#238](https://github.com/RyanZhangNTU/codex-pacer/issues/238)).
+- Mac and Windows: The expanded panel shows a capsule under Codex's quota with the resets you have and the next expiry. With other services beside Codex it alternates between the two. Clicking it opens History with the deadlines showing. It can be turned off in the Codex block of the Expanded Panel page.
+- Mac and Windows: Pacer reminds you before a banked reset expires, with a warning in the collapsed bar and, when system notifications are on, a notification. **Settings → Notifications** sets how many days ahead, three by default.
+- Mac and Windows: The expanded panel's header can show a **Return to Top Center** button while the island is moved freely. It is off by default; turn it on under **Expanded Panel → Buttons**.
+- Mac and Windows: When Claude Desktop asks for access to an app on your computer, the task shows that it waits for you instead of still running.
+- Mac and Windows: While a task waits for its own background work, the collapsed bar's status says so, as the task row does.
+- Mac and Windows: With the warnings item removed from the collapsed bar, the reminders that follow it, such as low credits, DeepSeek's alerts and expiring resets, no longer send notifications, as the Notifications page shows.
+- Mac and Windows: A Codex chat in which you edited an earlier message keeps its task and progress ring. Codex writes such a chat to a new file, which Pacer took for another chat's history, so on Windows the task disappeared and on Mac its ring stayed empty ([#259](https://github.com/RyanZhangNTU/codex-pacer/issues/259)).
+- Mac and Windows: A long Codex task keeps its progress ring to the end after writing a lot of output at once.
+- Windows: The collapsed bar's status words sit on its center line again instead of slightly lower and cut off ([#258](https://github.com/RyanZhangNTU/codex-pacer/issues/258)).
+- Windows: Dates and times follow your time zone instead of GMT, including reset and expiry times in History, chart labels and the week labels for DeepSeek and WorkBuddy ([#264](https://github.com/RyanZhangNTU/codex-pacer/issues/264)).
+
 ## 4.5.2
 
 - Mac and Windows: Pacer reads the credits of a WorkBuddy enterprise member, the cycle quota their administrator assigns ([#241](https://github.com/RyanZhangNTU/codex-pacer/issues/241)). If that read fails, Pacer keeps the last reading instead of showing the personal account's credits, and the sign-in window waits for a valid reading.

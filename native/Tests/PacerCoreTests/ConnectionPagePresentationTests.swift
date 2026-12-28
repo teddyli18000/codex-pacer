@@ -25,18 +25,68 @@ final class ConnectionPagePresentationTests: XCTestCase {
         let encoded = try JSONEncoder().encode(page), roundTrip = try JSONDecoder().decode(ConnectionPagePresentation.self, from: encoded)
         XCTAssertEqual(roundTrip, page)
     }
-    func testOfflineWaitingAndPausedSourcesRemainDistinctAndOptionalCloudDoesNotFailSummary() {
-        let prefix = ConnectionSource.controlPrefix
+    func testClaudeJoinsTheCodexRowOfAHostAddedInDesktop() throws {
+        let managed = ConnectionSource.managedSSHPrefix + "build"
         let page = ConnectionPagePresentation(enabledProviders: [.codex, .claude], statuses: [
-            .codex: ["local": status(), prefix + "offline": status(false, name: "Notebook", online: false),
-                prefix + "idle": status(false, available: nil, name: "Desktop", online: true, waiting: true)],
+            .codex: [managed: status(sessions: 2, name: "Build host")], .claude: [managed: status(sessions: 1)]],
+            claudeAliases: ["codex-build"], claudeIDs: ["codex-build": managed], configured: ["codex-build"],
+            names: ["codex-build": "Build host"])
+        XCTAssertEqual(page.hosts.map(\.id), [managed], "One machine is one row")
+        let host = try XCTUnwrap(page.hosts.first)
+        XCTAssertEqual(host.name, "Build host")
+        XCTAssertEqual(host.modules.map(\.provider), ["codex", "claude"])
+        XCTAssertEqual(host.modules.map(\.state), ["connected", "connected"])
+        XCTAssertEqual(page.sessionCount, 3)
+    }
+
+    func testCodexOnlyListsOffAndQueuedHostsWithoutCountingThem() {
+        let targets = (0..<10).map { index in
+            let alias = "lab-\(index)"
+            return RemoteActivityTarget(id: ConnectionSource.sshPrefix + alias, name: alias, alias: alias, home: "~/.codex")
+        }
+        let missing = ConnectionSource.sshPrefix + "absent"
+        let monitoring = SSHHostMonitoring(offIDs: [targets[0].id, missing])
+        let page = ConnectionPagePresentation(enabledProviders: [.codex], statuses: [.codex: [missing: status(false)]],
+            unavailableSSH: [targets[0].id, missing], hostsOnly: true, codexTargets: targets, monitoring: monitoring)
+        XCTAssertEqual(page.hosts.count, 10)
+        XCTAssertEqual(page.hosts.first { $0.id == targets[0].id }?.modules.first?.state, "notMonitored")
+        XCTAssertEqual(page.hosts.first { $0.id == targets[9].id }?.modules.first?.state, "queued")
+        XCTAssertEqual(page.sourceCount, 8)
+        XCTAssertEqual(page.sessionCount, 0)
+        XCTAssertFalse(page.retry)
+    }
+
+    func testManagedSSHHostsKeepTheirIDsAndNamesAcrossConnectionFailures() throws {
+        let connected = ConnectionSource.managedSSHPrefix + "build", unavailable = ConnectionSource.managedSSHPrefix + "other"
+        let discovered = ConnectionSource.sshPrefix + "build"
+        let page = ConnectionPagePresentation(enabledProviders: [.codex], statuses: [.codex: [
+            "local": status(sessions: 1), connected: status(sessions: 2, name: "Build host"), discovered: status(sessions: 3)
+        ]], unavailableSSH: [connected, unavailable, unavailable, "build"], names: [unavailable: "Build host"])
+
+        XCTAssertEqual(page.state, "retrying")
+        XCTAssertTrue(page.retry)
+        XCTAssertEqual(page.sources.map(\.key), ["local"])
+        XCTAssertEqual(Set(page.hosts.map(\.id)), [connected, unavailable, discovered])
+        XCTAssertEqual(page.sourceCount, 4)
+        XCTAssertEqual(page.sessionCount, 6)
+        let connectedHost = try XCTUnwrap(page.hosts.first { $0.id == connected })
+        XCTAssertEqual(connectedHost.name, "Build host")
+        XCTAssertEqual(connectedHost.modules.first?.key, connected)
+        XCTAssertEqual(connectedHost.modules.first?.state, "connected")
+        let failedHost = try XCTUnwrap(page.hosts.first { $0.id == unavailable })
+        XCTAssertEqual(failedHost.name, "Build host")
+        XCTAssertEqual(failedHost.modules.first?.key, unavailable)
+        XCTAssertEqual(failedHost.modules.first?.state, "retrying")
+        XCTAssertTrue(ConnectionSource.hasSSHFailure(in: [], unavailable: [unavailable]))
+    }
+
+    func testPausedSourcesRemainDistinctAndOptionalCloudDoesNotFailSummary() {
+        let page = ConnectionPagePresentation(enabledProviders: [.codex, .claude], statuses: [
+            .codex: ["local": status()],
             .claude: ["local": status(), ClaudeCloudProjectState.sourceID: status(false, available: false)]])
-        XCTAssertEqual(page.state, "offline"); XCTAssertFalse(page.retry)
-        XCTAssertEqual(page.sources.first { $0.kind == L10n.text("connections.kind.remote_control") }?.name, "Notebook")
-        XCTAssertEqual(page.sources.first { $0.name == "Notebook" }?.module.state, "offline")
-        XCTAssertEqual(page.sources.first { $0.name == "Desktop" }?.module.state, "idle")
+        XCTAssertNotEqual(page.state, "retrying"); XCTAssertFalse(page.retry)
         XCTAssertEqual(page.sources.first { $0.key == ClaudeCloudProjectState.sourceID }?.module.label, L10n.text("connections.state.cloud_signed_out"))
-        XCTAssertEqual(page.sourceCount, 4, "Optional signed-out Cloud Projects do not count as a broken source")
+        XCTAssertEqual(page.sourceCount, 2, "Optional signed-out Cloud Projects do not count as sources")
     }
     func testWSLSetupFailureAndQuotaCapabilityUseOnlyTheSameSourceProvider() {
         let wsl = ConnectionSource.wslPrefix + "fixture"

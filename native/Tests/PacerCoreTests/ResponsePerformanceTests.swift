@@ -4,6 +4,178 @@ import XCTest
 final class ResponsePerformanceTests: XCTestCase {
     private let thread = "019a0000-0000-7000-8000-000000000001"
     private let start = Date(timeIntervalSince1970: 1000)
+
+    private struct LinearHistory {
+        var turnID: String
+        var settled: [ResponsePerformance] = []
+        var latest: ResponsePerformance?
+        var latency: TimeInterval?
+
+        mutating func apply(_ sample: ResponsePerformance?, latency: TimeInterval?, responses: [ResponsePerformance] = []) {
+            if self.latency == nil, let latency, latency.isFinite, latency >= 0 { self.latency = latency }
+            for response in responses where response.turnID == turnID { record(response) }
+            guard let sample, sample.turnID == turnID else { return }
+            record(sample)
+            if latest == nil || sample.supersedes(latest!) { latest = sample }
+        }
+
+        private mutating func record(_ sample: ResponsePerformance) {
+            if let index = settled.firstIndex(where: { old in
+                if let id = sample.responseID, let oldID = old.responseID { return id == oldID }
+                return sample.startedAt == old.startedAt && sample.completedAt == old.completedAt
+            }) {
+                if sample.supersedes(settled[index]) { settled[index] = sample }
+            } else {
+                settled.append(sample)
+            }
+        }
+    }
+
+    private func sample(_ id: String?, ending: Double, tokens: Int, turn: String = "turn",
+                        source: ResponsePerformance.Source = .requestUsage) -> ResponsePerformance {
+        ResponsePerformance(responseID: id, turnID: turn, outputTokens: tokens, startedAt: start.addingTimeInterval(ending - 1),
+                            completedAt: start.addingTimeInterval(ending), source: source)!
+    }
+
+    private func assertHistory(_ meter: ResponsePerformanceMeter, _ reference: LinearHistory, line: UInt = #line) {
+        XCTAssertEqual(meter.settledResponses, reference.settled, line: line)
+        XCTAssertEqual(meter.latest, reference.latest, line: line)
+        XCTAssertEqual(meter.firstTokenLatency, reference.latency, line: line)
+    }
+
+    func testDistinctResponseMergesMatchLinearReplayAcrossTurns() {
+        let a = sample("A", ending: 10, tokens: 30, source: .observedRequest)
+        let b = sample("B", ending: 10, tokens: 40)
+        let correctedA = sample("A", ending: 9, tokens: 50)
+        let c = sample("C", ending: 20, tokens: 60)
+        var meter = ResponsePerformanceMeter(), reference = LinearHistory(turnID: "turn")
+        meter.start(turnID: "turn", at: start, observed: true)
+        func apply(_ sample: ResponsePerformance?, latency: Double?, responses: [ResponsePerformance] = [], line: UInt = #line) {
+            meter.apply(sample: sample, latency: latency, responses: responses)
+            reference.apply(sample, latency: latency, responses: responses)
+            assertHistory(meter, reference, line: line)
+        }
+        apply(b, latency: nil, responses: [a, b])
+        XCTAssertEqual(meter.settledResponses.map(\.responseID), ["A", "B"], "The same window can hold different IDs")
+        apply(c, latency: 2, responses: [c, correctedA])
+        XCTAssertEqual(meter.settledResponses, [correctedA, b, c], "Corrections replace in their original position")
+        let snapshot = meter
+        meter.merge(from: snapshot)
+        reference.apply(snapshot.latest, latency: snapshot.firstTokenLatency, responses: snapshot.settledResponses)
+        assertHistory(meter, reference)
+        apply(sample("C", ending: 21, tokens: 70), latency: 9, responses: snapshot.settledResponses)
+        XCTAssertEqual(meter.firstTokenLatency, 2)
+
+        meter.start(turnID: "next", at: start, observed: true)
+        reference = LinearHistory(turnID: "next")
+        meter.merge(from: snapshot)
+        assertHistory(meter, reference)
+        let next = sample("A", ending: 5, tokens: 80, turn: "next")
+        apply(next, latency: 1, responses: [b, next])
+        XCTAssertEqual(meter.settledResponses, [next])
+    }
+
+    func testDistinctResponseHistoriesMatchLinearReplayAroundIndexThreshold() {
+        let minimum = ResponsePerformanceMeter.indexedReplayMinimumResponses
+        for count in [minimum - 1, minimum, minimum + 1] {
+            let existing = (0..<count).map { sample("response-\($0)", ending: Double($0 + 1), tokens: 10) }
+            let corrected = sample("response-1", ending: 2.5, tokens: 20)
+            let appended = sample("response-\(count)", ending: Double(count + 1), tokens: 30)
+            let overlap = [corrected] + Array(existing.dropFirst(2)) + [appended]
+            for responses in [existing, overlap] {
+                var actual = ResponsePerformanceMeter(), reference = LinearHistory(turnID: "turn")
+                actual.start(turnID: "turn", at: start, observed: true)
+                actual.apply(sample: existing.last, latency: nil, responses: existing)
+                reference.apply(existing.last, latency: nil, responses: existing)
+
+                var incoming = ResponsePerformanceMeter()
+                incoming.start(turnID: "turn", at: start, observed: true)
+                incoming.apply(sample: responses.last, latency: 2, responses: responses)
+                actual.merge(from: incoming)
+                reference.apply(responses.last, latency: 2, responses: responses)
+                assertHistory(actual, reference)
+            }
+        }
+    }
+
+    func testMixedAndDuplicateResponseIDsMatchLinearReplay() {
+        let noID = sample(nil, ending: 10, tokens: 40, source: .runtimeUsage)
+        let b20 = sample("B", ending: 20, tokens: 200)
+        let b10 = sample("B", ending: 10, tokens: 100)
+        let c30 = sample("C", ending: 30, tokens: 300)
+        for (existing, incoming) in [([noID], [b20, b10]), ([b20], [noID, b10]),
+                                      ([c30], [noID, b10]), ([c30], [b10, noID]),
+                                      ([b20], [b10, b20]), ([noID, b20, b10], [c30, b20])] {
+            var meter = ResponsePerformanceMeter(), reference = LinearHistory(turnID: "turn")
+            meter.start(turnID: "turn", at: start, observed: true)
+            for value in existing {
+                meter.apply(sample: value, latency: nil)
+                reference.apply(value, latency: nil)
+            }
+            meter.apply(sample: incoming.last, latency: 3, responses: incoming)
+            reference.apply(incoming.last, latency: 3, responses: incoming)
+            assertHistory(meter, reference)
+        }
+
+        func speed(_ values: ArraySlice<ResponsePerformance>) -> Double {
+            Double(values.reduce(0) { $0 + $1.outputTokens }) / values.reduce(0) { $0 + $1.duration }
+        }
+        // Run the four-record counterexample on its own and with enough
+        // distinct IDs to reach the index's duplicate check.
+        for count in [0, ResponsePerformanceMeter.indexedReplayMinimumResponses] {
+            let tail = (0..<count).map { sample("tail-\($0)", ending: Double(31 + $0), tokens: 100) }
+            var meter = ResponsePerformanceMeter(), reference = LinearHistory(turnID: "turn")
+            meter.start(turnID: "turn", at: start, observed: true)
+            for value in [noID, b20, b10, c30] + tail {
+                meter.apply(sample: value, latency: nil)
+                reference.apply(value, latency: nil)
+            }
+            assertHistory(meter, reference)
+            XCTAssertEqual(speed(meter.settledResponses.prefix(3)), 200)
+            let copy = meter
+            meter.merge(from: copy)
+            reference.apply(copy.latest, latency: copy.firstTokenLatency, responses: copy.settledResponses)
+            assertHistory(meter, reference)
+            XCTAssertEqual(speed(meter.settledResponses.prefix(3)), 700.0 / 3)
+        }
+    }
+
+    func testAdaptiveReplayMatchesLinearHistoryAfterEveryCorrection() {
+        for count in [8, 23, 24, 32, 64, 111, 112, 128, 223, 224, 255, 256, 512] {
+            var meter = ResponsePerformanceMeter(), reference = LinearHistory(turnID: "turn")
+            meter.start(turnID: "turn", at: start, observed: true)
+            func replay(_ batch: [ResponsePerformance], latency: Double? = nil, line: UInt = #line) {
+                meter.apply(sample: batch.last, latency: latency, responses: batch)
+                reference.apply(batch.last, latency: latency, responses: batch)
+                assertHistory(meter, reference, line: line)
+            }
+            let anonymous = sample(nil, ending: 1, tokens: 25, source: .runtimeUsage)
+            let named = sample("late", ending: 2, tokens: 50)
+            let estimate = sample("estimate", ending: 3, tokens: 10, source: .observedRequest)
+            let tail = (0..<(count - 3)).map {
+                sample($0.isMultiple(of: 5) ? nil : "id-\($0)", ending: Double($0 + 10), tokens: 100)
+            }
+            let batch = [anonymous, named, estimate] + tail
+            replay(batch, latency: .nan)
+            replay(batch, latency: 0.25)
+            replay(batch.reversed(), latency: 1)
+            // An earlier anonymous match becomes a duplicate ID, then
+            // the next replay must correct the first of those positions.
+            replay([sample("late", ending: 1, tokens: 75), named, anonymous] + tail)
+            replay(reference.settled)
+            // Moving the estimate exposes its old window. Two IDs can then
+            // share that window, and an anonymous probe sees the first one.
+            let exact = sample("estimate", ending: 2.5, tokens: 55)
+            replay([exact, sample("a", ending: 3, tokens: 4), sample("b", ending: 3, tokens: 5)] + tail)
+            replay([sample(nil, ending: 3, tokens: 6), estimate] + tail +
+                [sample("other", ending: 7, tokens: 10, turn: "previous")])
+            replay(Array(tail.reversed()) + [sample("late", ending: 5000, tokens: 90)])
+            let windows = (0..<count).map { sample(nil, ending: Double($0 + 1), tokens: 3) }
+            replay(windows)
+            replay(windows.reversed())
+        }
+    }
+
     private func consume(_ meter: inout ResponsePerformanceMeter, output: Int = 600, id: String = "response-1", at seconds: Double = 10) {
         meter.observeRequest(id: id, turn: "turn", output: output, reasoning: 200, at: start.addingTimeInterval(seconds))
     }
@@ -82,40 +254,6 @@ final class ResponsePerformanceTests: XCTestCase {
         XCTAssertEqual(meter.latest?.tokensPerSecond, 60)
         meter.observeRuntime(total: 1600, last: 600, reasoning: nil, at: start.addingTimeInterval(20))
         XCTAssertEqual(meter.latest?.completedAt, start.addingTimeInterval(10))
-    }
-    func testNativeFirstNonemptyOutputAndFinalUsageAreObservedBeforeCompletion() throws {
-        var projection = DesktopWireProjection(threadID: thread)
-        var activity = SessionActivity(id: thread, phaseAwareRate: true)
-        func receive(_ value: [String: Any], _ seconds: Double) throws -> [[String: Any]] {
-            let view = try JSONFieldView.document(JSONSerialization.data(withJSONObject: value))
-            let events = try projection.consume(view, owner: "owner", at: start.addingTimeInterval(seconds))
-            for event in events { activity.consumeLive(event) }
-            return events
-        }
-        _ = try receive(["type": "snapshot", "revision": 0, "conversationState": ["turns": [], "latestTokenUsageInfo": ["total": ["outputTokens": 1000]]]], 0)
-        _ = try receive(["type": "patches", "baseRevision": 0, "revision": 1, "patches": [["op": "add", "path": ["turns", 0],
-            "value": ["turnId": "turn", "status": "inProgress", "items": [["id": "answer", "type": "agentMessage", "status": "inProgress", "text": ""]]]]]], 0)
-        _ = try receive(["type": "patches", "baseRevision": 1, "revision": 2, "patches": [["op": "replace", "path": ["turns", 0, "items", 0, "text"], "value": ""]]], 1)
-        XCTAssertNil(activity.firstTokenLatency); XCTAssertNil(activity.responsePerformance)
-        let first = try receive(["type": "patches", "baseRevision": 2, "revision": 3, "patches": [["op": "replace", "path": ["turns", 0, "items", 0, "text"], "value": "PRIVATE TEXT"]]], 2)
-        XCTAssertEqual(activity.firstTokenLatency, 2)
-        XCTAssertTrue(first.contains { $0["firstTextDelta"] as? Bool == true })
-        XCTAssertFalse(String(describing: first).contains("PRIVATE TEXT"))
-        let final = try receive(["type": "patches", "baseRevision": 3, "revision": 4, "patches": [
-            ["op": "replace", "path": ["turns", 0, "items", 0, "status"], "value": "completed"],
-            ["op": "replace", "path": ["latestTokenUsageInfo"], "value": ["total": ["outputTokens": 1600], "last": ["outputTokens": 600, "reasoningOutputTokens": 200]]],
-            ["op": "replace", "path": ["turns", 0, "status"], "value": "completed"]]], 10)
-        XCTAssertEqual(activity.responsePerformance?.tokensPerSecond, 60)
-        XCTAssertEqual(activity.responsePerformance?.reasoningTokens, 200)
-        XCTAssertEqual(activity.phase, .completed)
-        let count = try XCTUnwrap(final.firstIndex { $0["method"] as? String == "thread/tokenUsage/updated" })
-        let end = try XCTUnwrap(final.firstIndex { $0["method"] as? String == "turn/completed" })
-        XCTAssertLessThan(count, end)
-        // Historical hydration can supply stage, never first-token latency.
-        var attached = SessionActivity(id: thread, phaseAwareRate: true)
-        attached.consumeLive(["method": "turn/attached", "threadId": thread, "turnId": "turn", "at": 1000.0])
-        attached.consumeLive(["method": "item/agentMessage/delta", "threadId": thread, "turnId": "turn", "at": 1002.0, "hasText": true])
-        XCTAssertNil(attached.firstTokenLatency)
     }
     func testExactAccountingAfterReleaseUpdatesOnlyMatchingRetainedTurn() throws {
         var stream = RuntimeEventState(sourceID: "remote-ssh-discovered:test", sourceName: "SSH")
@@ -241,4 +379,46 @@ final class ResponsePerformanceTests: XCTestCase {
         XCTAssertNil(value.firstTokenLatency); XCTAssertNil(value.responsePerformance)
     }
 
+    /// A turn holding for background work writes nothing: its own speed is 0 in
+    /// its row and in the total, while work that runs keeps counting. A Codex for
+    /// Claude run shows its speed on its own line, so its task's row leaves it out.
+    func testAWaitingTurnCountsZeroAndARunsSpeedStaysOnItsOwnLine() {
+        func task(_ number: Int, tokens: Int, duration: Double) -> SessionActivity {
+            let id = String(format: "019a0000-0000-7000-8000-%012d", number)
+            var value = SessionActivity(id: id, phaseAwareRate: true)
+            for event in [["method": "turn/started", "at": start.addingTimeInterval(10 - duration).timeIntervalSince1970],
+                          ["method": "item/agentMessage/delta", "at": start.addingTimeInterval(10).timeIntervalSince1970, "hasText": true],
+                          ["method": "thread/tokenUsage/updated", "at": start.addingTimeInterval(10).timeIntervalSince1970,
+                           "outputTokens": tokens, "lastOutputTokens": tokens]] as [[String: Any]] {
+                var event = event; event["threadId"] = id; event["turnId"] = "turn"; value.consumeLive(event)
+            }
+            return value.canonicalized()
+        }
+        var primary = task(1, tokens: 600, duration: 10)
+        var helper = task(2, tokens: 600, duration: 20); helper.updateParent(primary.threadID)
+        var run = task(3, tokens: 600, duration: 30)
+        run.codexDelegation = .init(parentID: primary.id, label: nil, mode: .task, write: false, worktree: false, status: .running,
+                                    started: start, directory: FileManager.default.temporaryDirectory.appendingPathComponent("pacer-no-run"))
+        let at = start.addingTimeInterval(12)
+        func group() -> ActivityTaskGroup? { ActivityTaskGroup.make([primary, helper, run]).first }
+        XCTAssertEqual(group()?.members.count, 3)
+        XCTAssertEqual(group()?.displayedRate(at: at)?.value, 90, "The task's row adds its own threads, not the run's")
+        XCTAssertEqual(ActivityOverview(groups: [group()!], at: at).displayedRate, 110, "The total counts the run once")
+
+        primary.waitForBackground(kinds: ["subagent"], wakeups: 0, at: start.addingTimeInterval(11))
+        XCTAssertEqual(primary.phase, .running)
+        XCTAssertEqual(primary.displayedOutputEstimate(at: at)?.value, 0, "Waiting, the turn writes nothing")
+        XCTAssertEqual(primary.displayedOutputEstimate(at: at)?.isFresh, true)
+        XCTAssertFalse(primary.displayedRateIsEstimated(at: at))
+        XCTAssertEqual(primary.tokensPerSecond(at: at), 0)
+        XCTAssertEqual(primary.displayedOutputEstimate(at: start.addingTimeInterval(300))?.value, 0, "The last reply's speed never returns while it waits")
+        XCTAssertEqual(group()?.displayedRate(at: at)?.value, 30, "The subagent it waits for still counts")
+        let overview = ActivityOverview(groups: [group()!], at: at)
+        XCTAssertEqual(overview.displayedRate, 50); XCTAssertEqual(overview.tokensPerSecond, 50)
+        XCTAssertEqual(ActivityTaskGroup.make([primary]).first?.displayedRate(at: at)?.value, 0, "Alone, a waiting task reads 0")
+
+        primary.resumeBackgroundWork(at: start.addingTimeInterval(13))
+        XCTAssertNil(primary.currentBackgroundWait)
+        XCTAssertEqual(primary.displayedOutputEstimate(at: start.addingTimeInterval(13))?.value, 60, "Woken, the turn shows its measured speed again")
+    }
 }

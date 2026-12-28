@@ -8,6 +8,7 @@ import SwiftUI
 /// Release Notes has the full list.
 struct WhatsNewView: View {
     static let width: CGFloat = 480
+    private static let margin: CGFloat = 26
     private static let repository = "https://github.com/RyanZhangNTU/codex-pacer"
 
     let version: String
@@ -15,10 +16,12 @@ struct WhatsNewView: View {
     /// Nil only while measuring the natural height before the window opens.
     var height: CGFloat? = nil
     @ObservedObject var launchAtLogin: LaunchAtLoginPreference
+    /// Follows Codex's setup for a release that asks the user to finish it; nil leaves those steps out.
+    var model: IslandModel? = nil
     /// Applies a preference changed here to the running island.
     var onSettingsChange: () -> Void = {}
     /// Opens the main window on the page a highlight introduces.
-    var onOpenPane: (SettingsPane) -> Void = { _ in }
+    var onOpenPane: (SettingsDestination) -> Void = { _ in }
     /// The height the note needs, reported as explanations open and close
     /// so its window can grow to fit them.
     var onNaturalHeight: (CGFloat) -> Void = { _ in }
@@ -67,23 +70,32 @@ struct WhatsNewView: View {
                                 .foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
                         }
                         ForEach(Array(release.items.enumerated()), id: \.offset) { _, item in
-                            WhatsNewItemRow(item: item, launchAtLogin: launchAtLogin, large: true, detailInInfo: true,
-                                            openPane: onOpenPane)
+                            // Codex's two steps stand in for the highlight: without them no Codex task shows.
+                            if item.control == .codexHooksSetup, let model {
+                                CodexSetupCard(model: model)
+                            } else {
+                                WhatsNewItemRow(item: item, launchAtLogin: launchAtLogin, large: true, detailInInfo: true,
+                                                openPane: onOpenPane, useMenuBar: model?.useMenuBar)
+                            }
                         }
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 26)
+            .padding(.top, 20)
         }
-        .padding(.horizontal, 40).padding(.top, 40).padding(.bottom, 24)
+        .padding(.horizontal, Self.margin).padding(.top, 28).padding(.bottom, 18)
     }
 
     private var footer: some View {
         VStack(spacing: 12) {
-            Button(action: onDone) { Text(L10n.text("whats_new.done")).frame(maxWidth: .infinity) }
-                .buttonStyle(MainButtonStyle(prominent: true, height: 34))
-                .keyboardShortcut(.defaultAction)
+            if let model, releases.contains(where: { $0.items.contains { $0.control == .codexHooksSetup } }) {
+                WhatsNewSetupDone(model: model, onDone: onDone)
+            } else {
+                Button(action: onDone) { Text(L10n.text("whats_new.done")).frame(maxWidth: .infinity) }
+                    .buttonStyle(MainButtonStyle(prominent: true, height: 34))
+                    .keyboardShortcut(.defaultAction)
+            }
             Button {
                 if let url = URL(string: Self.repository + "/releases/tag/v" + version) { NSWorkspace.shared.open(url) }
             } label: {
@@ -95,12 +107,25 @@ struct WhatsNewView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 40).padding(.top, 6).padding(.bottom, 22)
+        .padding(.horizontal, Self.margin).padding(.top, 6).padding(.bottom, 22)
         .fixedSize(horizontal: false, vertical: true)
     }
 
     private static var naturalHeight: some View {
         GeometryReader { Color.clear.preference(key: WhatsNewNaturalHeight.self, value: $0.size.height) }
+    }
+}
+
+/// Later while Codex's steps are open; Continue, prominent, once they are done.
+private struct WhatsNewSetupDone: View {
+    @ObservedObject var model: IslandModel
+    let onDone: () -> Void
+
+    var body: some View {
+        let done = CodexSetupSteps(status: model.codexHookStatus, opensSettings: model.canOpenCodexSettings).done
+        Button(action: onDone) { Text(L10n.text(done ? "whats_new.done" : "whats_new.codex_setup.later")).frame(maxWidth: .infinity) }
+            .buttonStyle(MainButtonStyle(prominent: done, height: 34))
+            .keyboardShortcut(.defaultAction)
     }
 }
 
@@ -122,7 +147,10 @@ struct WhatsNewItemRow: View {
     /// place.
     var detailInInfo = false
     /// Opens the main window on a page; nil leaves page links out.
-    var openPane: ((SettingsPane) -> Void)? = nil
+    var openPane: ((SettingsDestination) -> Void)? = nil
+    /// Only the update note offers to switch in place. History always links out.
+    var useMenuBar: (() -> Void)? = nil
+    @AppStorage("islandDisplayMode") private var displayMode = ""
     @State private var showsInfo = false
     @AppStorage(IslandModel.showsEmbeddedClaudeSessionsKey) private var showsEmbeddedClaudeSessions = true
     @AppStorage(IslandModel.showsEmbeddedCodexSessionsKey) private var showsEmbeddedCodexSessions = true
@@ -150,7 +178,7 @@ struct WhatsNewItemRow: View {
                     }
                 }
                 .padding(.top, large && showsDetail ? 1 : 0)
-                Spacer(minLength: 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 control.padding(.top, large && showsDetail ? 9 : 0)
             }
             if detailInInfo, showsInfo {
@@ -169,19 +197,27 @@ struct WhatsNewItemRow: View {
                 set: { showsEmbeddedClaudeSessions = $0; showsEmbeddedCodexSessions = $0 })).labelsHidden().toggleStyle(.switch)
         case .showAppButtons:
             Toggle(L10n.text(item.titleKey), isOn: $showsAppButtons).labelsHidden().toggleStyle(.switch)
-        case .openExpandedPanel, .openCollapsedBar, .openAppearance, .openModules:
-            item.control?.settingsPane.map(pageLink)
-        case nil:
+        case .useMenuBar:
+            // Everyone updating from 4.10 meets the menu bar here first; once chosen, the button rests.
+            if let useMenuBar {
+                Button(L10n.text("whats_new.use_menu_bar"), action: useMenuBar).buttonStyle(.main).fixedSize()
+                    .disabled(displayMode == IslandDisplayMode.menuBar.rawValue)
+            } else if let destination = item.settingsDestination {
+                pageLink(destination)
+            }
+        case .openExpandedPanel, .openCollapsedBar, .openAppearance, .openModules, .openCollaboration, .openCollapseExpand, .openNotifications, nil:
+            if let destination = item.settingsDestination { pageLink(destination) }
+        case .codexHooksSetup:
             EmptyView()
         }
     }
 
     /// "Settings ›" to the page that holds what this highlight introduces.
-    @ViewBuilder private func pageLink(_ pane: SettingsPane) -> some View {
+    @ViewBuilder private func pageLink(_ pane: SettingsDestination, label: String? = nil) -> some View {
         if let openPane {
             Button { openPane(pane) } label: {
                 HStack(spacing: 3) {
-                    Text(L10n.text("whats_new.open_settings")).font(.system(size: 12.5))
+                    Text(label ?? L10n.text("whats_new.open_settings")).font(.system(size: 12.5))
                     Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold))
                 }
                 // Link blue, like Release Notes beside it on Help & Updates.
@@ -189,20 +225,34 @@ struct WhatsNewItemRow: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .accessibilityLabel(L10n.text("whats_new.open_settings_label", L10n.text(item.titleKey)))
+            .accessibilityLabel(label ?? L10n.text("whats_new.open_settings_label", L10n.text(item.titleKey)))
+        }
+    }
+}
+
+extension WhatsNew.Item {
+    var settingsDestination: SettingsDestination? {
+        switch titleKey {
+        case "whats_new.click_to_open": .page(.position)
+        case "whats_new.free_move", "whats_new.screen_position": .page(.position)
+        default: control?.settingsDestination
         }
     }
 }
 
 extension WhatsNew.Item.Control {
     /// The main window page a highlight's link opens; nil for a switch.
-    var settingsPane: SettingsPane? {
+    var settingsDestination: SettingsDestination? {
         switch self {
-        case .openExpandedPanel: .expandedPanel
-        case .openCollapsedBar: .collapsedBar
-        case .openAppearance: .appearance
-        case .openModules: .modules
-        case .openAtLogin, .showEmbeddedSessions, .showAppButtons: nil
+        case .openExpandedPanel: .editor(.expandedPanel)
+        case .openCollapsedBar: .editor(.collapsedBar)
+        case .useMenuBar: .page(.position)
+        case .openNotifications: .page(.notifications)
+        case .openAppearance: .page(.appearance)
+        case .openModules: .page(.modules)
+        case .openCollaboration: .page(.collaboration)
+        case .openCollapseExpand: .page(.position)
+        case .openAtLogin, .showEmbeddedSessions, .showAppButtons, .codexHooksSetup: nil
         }
     }
 }

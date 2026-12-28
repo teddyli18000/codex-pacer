@@ -25,11 +25,11 @@ final class PresentationEnumCodableTests: XCTestCase {
 
     func testEveryCaseKeepsItsOriginalJSONStringAndRejectsUnknownStrings() throws {
         try check(CompactWarningPresentation.Item.Kind.allCases,
-            ["fiveHour", "ssh", "quotaDelay", "exhausted", "lowBalance", "spike", "overBudget", "nearingBudget", "lowCredits"])
+            ["fiveHour", "ssh", "quotaDelay", "exhausted", "lowBalance", "spike", "overBudget", "nearingBudget", "lowCredits", "resetExpiry", "codexHooks"])
         try check(DeepSeekAlertPresentation.Kind.allCases, ["exhausted", "lowBalance", "spike", "overBudget", "nearingBudget"])
         try check(DeepSeekConnectionPresentation.Action.allCases, ["signIn", "refresh"])
         try check(DeepSeekConnectionPresentation.Color.allCases, ["green", "secondary", "orange"])
-        try check(AgentProvider.allCases, ["codex", "claude", "deepseek", "workbuddy", "workbuddy-ai"])
+        try check(AgentProvider.allCases, ["codex", "claude", "deepseek", "workbuddy", "workbuddy-ai", "antigravity"])
         try check([QuotaDashboardPresentation.Verdict.spare, .steady, .fast], ["spare", "steady", "fast"])
         try check(P.SingleTask.allCases, ["stage", "count", "percent"])
         typealias O = CompactComponentOptions
@@ -40,13 +40,13 @@ final class PresentationEnumCodableTests: XCTestCase {
         try check(O.RateMeasure.allCases, ["total", "average"])
         try check(O.FirstOutputValue.allCases, ["latest", "median"])
         try check(O.QuotaMultiple.allCases, ["alternate", "pair", "lowest"])
-        try check(O.RingLayout.allCases, ["concentric", "sideBySide", "split"])
+        try check(O.RingLayout.allCases, ["single", "concentric", "sideBySide", "split"])
         try check(O.TimeStyle.allCases, ["percent", "countdown"])
         try check(O.ClockShow.allCases, ["always", "peak"])
         try check(O.WarningStyle.allCases, ["capsule", "dot"])
         try check(CompactBarSize.allCases, ["small", "standard", "large", "extraLarge"])
         try check(P.Metric.allCases, ["remaining", "pace"])
-        try check(P.RingChoice.allCases, ["", "none", "codex", "claude", "deepseek", "workbuddy", "workbuddy-ai"])
+        try check(P.RingChoice.allCases, ["", "none", "codex", "claude", "deepseek", "workbuddy", "workbuddy-ai", "antigravity"])
     }
 
     private func roundTrip<T: Codable & Equatable>(_ type: T.Type, _ oldJSON: String,

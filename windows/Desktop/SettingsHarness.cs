@@ -11,17 +11,19 @@ using System.Windows.Threading;
 
 namespace CodexPacer.Windows;
 
-/// A module read by the shared local adapter, laid out like the built-in
-/// pages: the header switch, Status (local tasks, account, credits), Display
-/// (progress ring, turn credits) and the folded data folder.
+/// A module read by the shared local adapter, laid out like every module page:
+/// the header switch, Status (task monitoring, account, usage), Display
+/// (progress ring, usage per turn), Usage Settings (the credits in detail) and
+/// the folded data folder.
 internal sealed partial class SettingsWindow
 {
     private StackPanel? harnessSections;
     private Border? harnessOff;
     private CheckBox? harnessEnabled, harnessProgress, harnessTurnCredits;
-    private Button? harnessAutomatic, harnessRefresh;
-    private Ellipse? harnessStatusDot, harnessAccountDot;
-    private TextBlock? harnessDetection, harnessState, harnessHint;
+    private Button? harnessAutomatic;
+    private Ellipse? harnessAccountDot;
+    private TextBlock? harnessDetection, harnessUsage;
+    private Grid? harnessUsageRow;
     // The progress ring's step card, for a module whose app must trust Pacer's tool.
     private Border? harnessProgressChip;
     private TextBlock? harnessProgressChipText, harnessProgressInfo;
@@ -32,20 +34,25 @@ internal sealed partial class SettingsWindow
     private StackPanel? harnessCreditsBlock;
     private string harnessCreditsKey = "";
     private Button? harnessAccountSignIn, harnessAccountOptions;
-    private bool refreshingHarness;
+    private TextBlock? harnessQuotaAccount, harnessQuotaUsage;
+    private Button? harnessOpenApp, harnessQuotaRefresh;
+    private ComboBox? harnessGroup;
+    // Antigravity's "Keep in menu bar" guide, shown while it is off.
+    private Grid? harnessBackground;
 
     private void ClearHarnessPage()
     {
         harnessSections = null; harnessOff = null;
         harnessEnabled = harnessProgress = harnessTurnCredits = null;
-        harnessAutomatic = harnessRefresh = null;
-        harnessStatusDot = harnessAccountDot = null;
-        harnessDetection = harnessState = harnessHint = null;
+        harnessAutomatic = null;
+        harnessAccountDot = null;
+        harnessDetection = harnessUsage = null; harnessUsageRow = null;
         harnessProgressPoll?.Stop(); harnessProgressPoll = null;
         harnessProgressChip = null; harnessProgressChipText = harnessProgressInfo = null; harnessProgressBody = null; harnessProgressKey = "";
         harnessAccountState = harnessAccountHelp = null; harnessCreditsBlock = null; harnessCreditsKey = "";
         harnessAccountSignIn = harnessAccountOptions = null;
-        refreshingHarness = false;
+        harnessQuotaAccount = harnessQuotaUsage = null; harnessOpenApp = harnessQuotaRefresh = null; harnessGroup = null;
+        harnessBackground = null;
     }
 
     private void BuildHarnessPage(string provider)
@@ -61,36 +68,69 @@ internal sealed partial class SettingsWindow
         harnessOff = ModuleOffCard(); form.Children.Add(harnessOff);
         harnessSections = new StackPanel(); form.Children.Add(harnessSections);
 
-        // Local tasks: one state, with Rescan only while nothing is found, as Codex's CLI row.
-        var rescan = new Button { Content = ui.Text("settings.rescan"), Visibility = Visibility.Collapsed }; harnessRefresh = rescan;
-        Identify(rescan, id + ".refresh", ui.Text("settings.rescan")); editors.Add(rescan);
-        rescan.Click += async (_, _) =>
-        {
-            refreshingHarness = true; rescan.IsEnabled = false;
-            try { await client.SendAsync("refreshLocalHarness", new { provider }); }
-            catch (Exception error) when (ProviderLoginWindow.Recoverable(error) || error is EngineCommandException)
-            { if (harnessRefresh == rescan) ShowIssue("windows.connection.refresh_failed"); }
-            finally { if (harnessRefresh == rescan) { refreshingHarness = false; RefreshHarnessPage(); } }
-        };
-        harnessHint = Detail("");
-        var status = StatusRow(ui.Text("harness.local_tasks"), out var dot, out var state, rescan, harnessHint);
-        harnessStatusDot = dot; harnessState = state;
-        Identify(state, id + ".status", "");
-        var rows = new List<UIElement> { status };
+        // Task monitoring, with Rescan while nothing is found, as every module's first row.
+        var rows = new List<UIElement> { ModuleStatusRow(provider + ".monitoring", ui.Text("provider.monitoring")) };
         if (descriptor.ReportsAccountCredits == true)
         {
             rows.Add(BuildHarnessAccountRow(provider, id));
+            // The credits available now, while signed in, as on the Mac; the credits in detail wait in Usage Settings.
+            harnessUsage = Label("", 12.5); harnessUsage.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary");
+            Identify(harnessUsage, id + ".usage", "");
+            harnessUsageRow = InfoRow(ui.Text("provider.usage"), harnessUsage, id: id + ".usage"); harnessUsageRow.Visibility = Visibility.Collapsed;
+            rows.Add(harnessUsageRow);
             harnessCreditsBlock = new StackPanel(); Identify(harnessCreditsBlock, id + ".credits_block", ui.Text("harness.credits"));
-            rows.Add(harnessCreditsBlock);
+        }
+        if (descriptor.QuotaGroups != null)
+        {
+            StackPanel Actions(TextBlock label, Button button)
+            {
+                var actions = new StackPanel { Orientation = Orientation.Horizontal };
+                label.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary");
+                label.VerticalAlignment = VerticalAlignment.Center; label.Margin = new Thickness(0, 0, 8, 0);
+                actions.Children.Add(label); actions.Children.Add(button); return actions;
+            }
+            harnessQuotaAccount = Label("", 12.5); harnessQuotaUsage = Label("", 12.5);
+            string open = HarnessAccountCard.Fields(ui, "activity.open_app", descriptor.DisplayName ?? provider);
+            harnessOpenApp = new Button { Content = open }; Identify(harnessOpenApp, id + ".open", open);
+            harnessOpenApp.Click += async (_, _) =>
+            {
+                if (!demo && !await WindowsConversationApplication.OpenApplicationAsync(provider))
+                    ShowIssueText(HarnessAccountCard.Fields(ui, "progress_guide.plugin.open_failed", descriptor.DisplayName ?? provider));
+            };
+            harnessQuotaRefresh = new Button { Content = ui.Text("common.refresh") };
+            Identify(harnessQuotaRefresh, id + ".refresh", ui.Text("common.refresh"));
+            harnessQuotaRefresh.Click += async (_, _) =>
+            {
+                try { await client.SendAsync("retryQuota", new { provider }); }
+                catch (Exception error) when (error is System.IO.IOException or OperationCanceledException or InvalidOperationException)
+                { ShowIssue("windows.connection.refresh_failed"); }
+            };
+            rows.Add(InfoRow(ui.Text("provider.account"), Actions(harnessQuotaAccount, harnessOpenApp), id: id + ".account"));
+            rows.Add(InfoRow(ui.Text("provider.usage"), Actions(harnessQuotaUsage, harnessQuotaRefresh), id: id + ".usage"));
+            // Antigravity quits with its window, and its quota stops, unless "Keep in menu bar" is on.
+            if (provider == "antigravity") rows.Add(harnessBackground = BuildBackgroundRow(id));
         }
         harnessSections.Children.Add(SectionTitle(ui.Text("main.section.status")));
         harnessSections.Children.Add(Card(rows.ToArray()));
 
         var display = new List<UIElement>();
-        if (descriptor.HasTaskProgress == true) display.Add(BuildHarnessProgressRow(client, provider, id, descriptor));
+        if (descriptor.QuotaGroups is { } groups)
+        {
+            var choice = harnessGroup = new ComboBox { SelectedValuePath = "Tag", MinWidth = 120 };
+            foreach (var item in groups.Options) choice.Items.Add(new ComboBoxItem { Tag = item.Id, Content = item.Label });
+            choice.SelectedValue = groups.Selected; Identify(choice, id + ".group", groups.Title); editors.Add(choice);
+            choice.SelectionChanged += async (_, _) =>
+            {
+                if (synchronizing || busy || activePane != provider || choice.SelectedValue is not string selected ||
+                    selected == HarnessModule(provider)?.QuotaGroups?.Selected) return;
+                await Change(p => p with { HarnessQuotaGroups = new(p.HarnessQuotaGroups) { [groups.DefaultsKey] = selected } });
+            };
+            display.Add(InfoRow(groups.Title, choice, id: id + ".quota_group"));
+        }
+        if (descriptor.HasTaskProgress == true) display.Add(BuildHarnessProgressRow(provider, id, descriptor));
         if (descriptor.ReportsAccountCredits == true || descriptor.ReportsSessionUsage == true)
         {
-            var credits = Toggle("harness.turn_credits", "main.info.harness_turn_credits", id + ".turn_credits", out var creditsSwitch);
+            var credits = Toggle("provider.turn_usage", "main.info.harness_turn_credits", id + ".turn_credits", out var creditsSwitch);
             harnessTurnCredits = creditsSwitch; editors.Add(creditsSwitch);
             BindToggle(creditsSwitch, (p, value) => p with
             {
@@ -104,12 +144,35 @@ internal sealed partial class SettingsWindow
             harnessSections.Children.Add(SectionTitle(ui.Text("main.section.display")));
             harnessSections.Children.Add(Card(display.ToArray()));
         }
+        if (harnessCreditsBlock != null)
+        {
+            harnessSections.Children.Add(SectionTitle(ui.Text("provider.usage_settings")));
+            harnessSections.Children.Add(Card(harnessCreditsBlock));
+        }
         if (descriptor.Local == true) harnessSections.Children.Add(Card(ProviderHomeEditor(provider)));
+    }
+
+    /// Antigravity's "Keep in menu bar" while it is off: one line says where to
+    /// turn it on, and the reason waits behind ⓘ. The row goes once it is on.
+    private Grid BuildBackgroundRow(string id)
+    {
+        string title = ui.Text("antigravity.background.title");
+        var state = Label(ui.Text("antigravity.background.off"), 11.5, FontWeights.SemiBold);
+        state.SetResourceReference(TextBlock.ForegroundProperty, "SettingsNoticeText");
+        var chip = new Border { CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 2, 8, 2), Child = state };
+        chip.SetResourceReference(Border.BackgroundProperty, "SettingsNoticeFill");
+        Identify(chip, id + ".background_state", state.Text);
+        var steps = Detail(ui.Text("antigravity.background.steps").Replace("%@", "Ctrl+,", StringComparison.Ordinal));
+        Identify(steps, id + ".background_steps", steps.Text);
+        var row = InfoRow(title, chip, ui.Text("antigravity.background.info"), steps, id + ".background");
+        Identify(row, id + ".background", title);
+        row.Visibility = Visibility.Collapsed;
+        return row;
     }
 
     /// The progress ring switch. A module whose app must trust Pacer's tool also
     /// gets Core's step card under it, until the app has reported progress.
-    private UIElement BuildHarnessProgressRow(EngineClient client, string provider, string id, EngineModule descriptor)
+    internal UIElement BuildHarnessProgressRow(string provider, string id, EngineModule descriptor)
     {
         string title = ui.Text("main.claude.ring");
         var progress = new CheckBox { Style = (Style)FindResource("SettingsSwitch"), VerticalAlignment = VerticalAlignment.Center };
@@ -178,7 +241,7 @@ internal sealed partial class SettingsWindow
         foreach (UIElement child in harnessProgressBody.Children) PageAccessibility.Retire(child);
         harnessProgressBody.Children.Clear();
         // A stage with only an action, such as opening an app never opened, still shows its button, as on the Mac.
-        bool shown = guide != null && (guide.Steps.Count > 0 || guide.Line != null || guide.Action != null);
+        bool shown = guide != null && (guide.Steps.Count > 0 || guide.Line != null || guide.Action != null || guide.Picture != null);
         harnessProgressBody.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
         if (!shown) return;
 
@@ -187,28 +250,34 @@ internal sealed partial class SettingsWindow
             if (guide!.Action is not string action || guide.ActionTitle is not string title) return null;
             // A prompt turns the button into its confirmation.
             if (harnessGuidePrompt is { Kind: "tasks" }) { action = "restartConfirmed"; title = ui.Text("progress_guide.restart.confirm_action"); }
-            var button = new Button { Content = title, IsEnabled = editable && !demo, Margin = new Thickness(0, 0, 10, 0) };
+            bool canAct = editable && (!demo || action == "openApp");
+            var button = new Button { Content = title, IsEnabled = canAct, Margin = new Thickness(0, 0, 10, 0) };
             if (action != "retry") button.Style = (Style)FindResource("SettingsProminentButton");
             Identify(button, id + ".progress_action", title); editors.Add(button);
             button.Click += async (_, _) =>
             {
+                if (!canAct) return;
                 button.IsEnabled = false;
                 bool done = action switch
                 {
                     "openConnectors" => await OpenHarnessConnectorsAsync(provider, guide.Stage == "launch"),
-                    "openApp" => await WindowsConversationApplication.OpenApplicationAsync(provider),
+                    "openApp" => await OpenHarnessGuideAppAsync(provider),
                     "restartApp" => await RestartHarnessAppAsync(provider, confirmed: false),
                     "restartConfirmed" => await RestartHarnessAppAsync(provider, confirmed: true),
                     _ => await RetryHarnessProgressAsync(provider)
                 };
                 if (harnessProgressBody == null) return;
-                button.IsEnabled = editable && !demo;
+                button.IsEnabled = canAct;
                 if (!done && action == "retry") ShowIssue("harness.progress_state.failed");
-                else if (!done) ShowIssueText(HarnessAccountCard.Fields(ui, "harness.progress_state.open_failed",
+                else if (!done) ShowIssueText(HarnessAccountCard.Fields(ui, WindowsConversationApplication.CanOpenConnectors(provider)
+                    ? "harness.progress_state.open_failed" : "progress_guide.plugin.open_failed",
                     HarnessModule(provider)?.DisplayName is { Length: > 0 and <= 64 } app ? app : PaneTitle(provider)));
             };
             return button;
         }
+        string? waitingText = guide!.WaitingText;
+        if (waitingText == null && guide.Waiting && HarnessModule(provider)?.Launch?.ConnectorsPath != null)
+            waitingText = ui.Text("progress_guide.waiting");
         UIElement ActionRow()
         {
             var row = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
@@ -221,12 +290,12 @@ internal sealed partial class SettingsWindow
                 Identify(note, id + ".progress_prompt", note.Text); row.Children.Add(note);
             }
             if (Action() is { } button) row.Children.Add(button);
-            if (guide!.Waiting)
+            if (waitingText != null)
             {
                 var waiting = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 var glyph = new IconGlyph { Symbol = "clock", Width = 13, Height = 13, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center };
                 glyph.SetResourceReference(IconGlyph.InkProperty, "SettingsSecondary");
-                var text = Label(guide.WaitingText ?? ui.Text("progress_guide.waiting"), 12); text.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary");
+                var text = Label(waitingText, 12); text.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary");
                 text.VerticalAlignment = VerticalAlignment.Center;
                 waiting.Children.Add(glyph); waiting.Children.Add(text);
                 Identify(waiting, id + ".progress_waiting", text.Text);
@@ -235,12 +304,29 @@ internal sealed partial class SettingsWindow
             return row;
         }
 
-        if (guide!.Steps.Count == 0)
+        void AddPicture(StackPanel parent)
+        {
+            if (ProgressGuidePicture.Draw(guide.Picture, guide.ApprovalCard, provider, ui, settingsLight) is not { } picture) return;
+            picture.Margin = new Thickness(0, 8, 0, 0);
+            if (picture.HorizontalAlignment != HorizontalAlignment.Stretch) { parent.Children.Add(picture); return; }
+            // As on the Mac, a stretching picture fills the width up to its maximum, from the left.
+            var holder = new Grid();
+            holder.ColumnDefinitions.Add(new ColumnDefinition { MaxWidth = picture.MaxWidth });
+            picture.MaxWidth = double.PositiveInfinity;
+            holder.Children.Add(picture);
+            parent.Children.Add(holder);
+        }
+
+        if (guide.Steps.Count == 0)
         {
             var problem = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
-            var line = Label(guide.Line!, 12.5); line.TextWrapping = TextWrapping.Wrap;
-            Identify(line, id + ".progress_line", guide.Line!); problem.Children.Add(line);
-            problem.Children.Add(ActionRow());
+            if (guide.Line is string message)
+            {
+                var line = Label(message, 12.5); line.TextWrapping = TextWrapping.Wrap;
+                Identify(line, id + ".progress_line", message); problem.Children.Add(line);
+            }
+            AddPicture(problem);
+            if (guide.Action != null || waitingText != null) problem.Children.Add(ActionRow());
             harnessProgressBody.Children.Add(problem);
             return;
         }
@@ -250,7 +336,6 @@ internal sealed partial class SettingsWindow
             var line = new Grid { Margin = new Thickness(0, index == 0 ? 0 : 4, 0, index == guide.Steps.Count - 1 ? 12 : 4) };
             line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
             line.ColumnDefinitions.Add(new ColumnDefinition());
-            line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var mark = new Border { Width = 20, Height = 20, CornerRadius = new CornerRadius(10), VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 1, 0, 0) };
             var number = new TextBlock { FontSize = 11, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
                 Text = step.State == "done" ? "\u2713" : (index + 1).ToString(System.Globalization.CultureInfo.CurrentCulture) };
@@ -266,38 +351,25 @@ internal sealed partial class SettingsWindow
             title.SetResourceReference(TextBlock.ForegroundProperty, step.State switch { "done" => "SettingsSecondary", "current" => "SettingsPrimary", _ => "SettingsDisabled" });
             body.Children.Add(title);
             // Only the current step shows where to click, as one large picture.
-            if (step.State == "current" && guide.Picture is string picture)
+            if (step.State == "current")
             {
-                var art = picture == "trust" ? TrustPicture(provider) : CustomConnectorPicture();
-                art.Margin = new Thickness(0, 8, 0, 0); body.Children.Add(art);
+                if (guide.Example is string example)
+                    body.Children.Add(new ProgressGuideExample(example, ui) { Margin = new Thickness(0, 4, 0, 0) });
+                if (step.Detail is string detail)
+                {
+                    var text = Label(detail, 12.5);
+                    text.Margin = new Thickness(0, 4, 0, 0); text.TextWrapping = TextWrapping.Wrap;
+                    text.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary");
+                    Identify(text, id + ".progress_detail", detail); body.Children.Add(text);
+                }
+                AddPicture(body);
+                if (guide.Action != null || waitingText != null) body.Children.Add(ActionRow());
             }
-            if (step.State == "current" && (guide.Action != null || guide.Waiting)) body.Children.Add(ActionRow());
             line.Children.Add(body);
             Identify(line, id + ".progress_step" + index, step.Title);
             AutomationProperties.SetItemStatus(line, ui.Text("progress_guide.state." + step.State));
             harnessProgressBody.Children.Add(line);
         }
-    }
-
-    /// The top of the app's connectors page, drawn: its tabs, and Custom
-    /// Connector at the right inside a ring, the one button to click now.
-    private DecorativeBorder CustomConnectorPicture()
-    {
-        var bar = new DockPanel { LastChildFill = true };
-        var button = new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 5, 12, 6), Background = new SolidColorBrush(Color.FromRgb(29, 29, 31)) };
-        button.Child = new TextBlock { Text = "\u270E " + ui.Text("progress_guide.trust_card.custom"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
-        var ring = new Border { BorderThickness = new Thickness(2.5), CornerRadius = new CornerRadius(11), Padding = new Thickness(3), Child = button, VerticalAlignment = VerticalAlignment.Center };
-        ring.SetResourceReference(Border.BorderBrushProperty, "SettingsAccent");
-        DockPanel.SetDock(ring, Dock.Right); bar.Children.Add(ring);
-        var tabs = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        foreach (var (key, chosen) in new[] { ("progress_guide.trust_card.experts", false), ("progress_guide.trust_card.skills", false), ("progress_guide.trust_card.tab", true) })
-        {
-            var tab = Label(ui.Text(key), 14, chosen ? FontWeights.Bold : FontWeights.Normal); tab.Margin = new Thickness(0, 0, 18, 0);
-            tab.SetResourceReference(TextBlock.ForegroundProperty, chosen ? "SettingsPrimary" : "SettingsDisabled");
-            tabs.Children.Add(tab);
-        }
-        bar.Children.Add(tabs);
-        return PictureFrame(bar);
     }
 
     /// A credits dial on this page draws with the page's theme brushes and the brand's shade for it.
@@ -309,44 +381,12 @@ internal sealed partial class SettingsWindow
             settingsLight ? Brushes.White : Brushes.Black, PacerPalette.BrandShade(provider, settingsLight));
     }
 
-    /// Pacer's tool in the app's custom connectors, drawn, with Trust inside a ring.
-    private DecorativeBorder TrustPicture(string provider)
-    {
-        var item = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Padding = new Thickness(11, 9, 11, 10), MaxWidth = 380, HorizontalAlignment = HorizontalAlignment.Left };
-        item.SetResourceReference(Border.BorderBrushProperty, "SettingsSeparator"); item.SetResourceReference(Border.BackgroundProperty, "SettingsCard");
-        var grid = new Grid(); grid.ColumnDefinitions.Add(new ColumnDefinition()); grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var lines = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
-        var name = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 3) };
-        name.Children.Add(new Border { Width = 16, Height = 16, CornerRadius = new CornerRadius(4), Background = new SolidColorBrush(Color.FromRgb(48, 176, 199)), Margin = new Thickness(0, 0, 7, 0) });
-        name.Children.Add(Label("pacer_progress", 12.5, FontWeights.SemiBold));
-        lines.Children.Add(name);
-        var caption = Label(ui.Text("progress_guide.trust_card.caption"), 11); caption.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondary"); lines.Children.Add(caption);
-        var detail = Label(ui.Text("progress_guide.trust_card.detail"), 11.5); detail.TextWrapping = TextWrapping.Wrap; detail.Margin = new Thickness(0, 2, 0, 0); lines.Children.Add(detail);
-        grid.Children.Add(lines);
-        // As the Mac draws it: white on the brand's deeper shade on a light page, dark ink on its light shade on a dark one.
-        var trust = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(14, 4, 14, 5), Background = PacerPalette.BrandShade(provider, settingsLight) };
-        trust.Child = new TextBlock { Text = ui.Text("progress_guide.trust_card.button"), FontSize = 12.5, FontWeight = FontWeights.SemiBold,
-            Foreground = settingsLight ? Brushes.White : new SolidColorBrush(Color.FromArgb(204, 0, 0, 0)) };
-        var ring = new Border { BorderThickness = new Thickness(2.5), CornerRadius = new CornerRadius(10), Padding = new Thickness(3), Child = trust, VerticalAlignment = VerticalAlignment.Center };
-        ring.SetResourceReference(Border.BorderBrushProperty, "SettingsAccent");
-        Grid.SetColumn(ring, 1); grid.Children.Add(ring);
-        item.Child = grid;
-        return PictureFrame(item);
-    }
-
-    // A picture only: the step's title and button carry the meaning.
-    private static DecorativeBorder PictureFrame(UIElement content)
-    {
-        var frame = new DecorativeBorder { CornerRadius = new CornerRadius(10), Padding = new Thickness(14, 12, 14, 12), Child = content, MaxWidth = 520, HorizontalAlignment = HorizontalAlignment.Left };
-        frame.SetResourceReference(Border.BackgroundProperty, "SettingsInfoFill");
-        return frame;
-    }
-
     // Which modules' connectors the user opened from the card, and when, for
     // the guide's open and custom steps.
     private static readonly Dictionary<string, DateTime> openedHarnessConnectors = new(StringComparer.Ordinal);
     // Modules whose app Pacer is restarting: a check in between sees it closed.
     private static readonly HashSet<string> restartingHarnessApps = new(StringComparer.Ordinal);
+    internal static bool RestartingHarness(string provider) => restartingHarnessApps.Contains(provider);
 
     // A confirmation the card shows in place of its action.
     private sealed record HarnessGuidePrompt(string Provider, string Stage, string Kind);
@@ -366,8 +406,17 @@ internal sealed partial class SettingsWindow
         if (!await WindowsConversationApplication.OpenProgressConnectorsAsync(provider)) return false;
         openedHarnessConnectors[provider] = DateTime.UtcNow;
         OpenGuideFloat(provider);
+        _ = AppWindows.BringForwardAsync(HarnessModule(provider)?.Launch?.Executables);
         await RefreshHarnessProgressConnectionAsync(polling: true, provider);
         return true;
+    }
+
+    private async Task<bool> OpenHarnessGuideAppAsync(string provider)
+    {
+        OpenGuideFloat(provider);
+        if (demo || await WindowsConversationApplication.OpenApplicationAsync(provider)) return true;
+        CloseGuideFloat(provider);
+        return false;
     }
 
     /// One click for the reopen step: Pacer closes the app and opens it at its
@@ -378,49 +427,48 @@ internal sealed partial class SettingsWindow
         bool busy = engine?.LatestSnapshot?.Tasks.Any(task => task.Provider == provider && task.Phase is not ("completed" or "interrupted")) == true;
         if (busy && !confirmed) { ShowGuidePrompt(provider, "tasks"); return true; }
         harnessGuidePrompt = null;
-        restartingHarnessApps.Add(provider);
+        if (!restartingHarnessApps.Add(provider)) return true;
         // The guide says Pacer is restarting the app right away; it takes seconds.
-        OpenGuideFloat(provider, bringForward: false);
+        OpenGuideFloat(provider);
+        bool reopenFloat = false;
         try
         {
             var result = await WindowsConversationApplication.RestartForGuideAsync(provider, executables);
             if (result == WindowsConversationApplication.RestartResult.StillRunning)
             {
+                reopenFloat = HarnessGuideFloat.Current?.Provider == provider;
                 CloseGuideFloat(provider);
                 issue.Text = ui.Text("progress_guide.restart.failed").Replace("%@", module.DisplayName ?? provider, StringComparison.Ordinal);
                 issue.Visibility = Visibility.Visible;
                 // Once the user quits it, Pacer opens it again, as the hint says.
-                if (!await WindowsConversationApplication.WaitForExitAsync(executables, TimeSpan.FromMinutes(3))
-                    || !await WindowsConversationApplication.OpenProgressConnectorsAsync(provider)) return true;
+                if (!await WindowsConversationApplication.WaitForExitAsync(provider, executables, TimeSpan.FromMinutes(3))
+                    || !await WindowsConversationApplication.ReopenForGuideAsync(provider)) return true;
                 issue.Visibility = Visibility.Collapsed;
             }
             else if (result != WindowsConversationApplication.RestartResult.Restarted) { CloseGuideFloat(provider); return false; }
-            openedHarnessConnectors[provider] = DateTime.UtcNow;
+            if (module.Launch.ConnectorsPath != null) openedHarnessConnectors[provider] = DateTime.UtcNow;
         }
         finally { restartingHarnessApps.Remove(provider); }
-        OpenGuideFloat(provider);
+        if (reopenFloat) OpenGuideFloat(provider);
+        else HarnessGuideFloat.Follow();
+        if (module.Launch.ConnectorsPath != null) _ = AppWindows.BringForwardAsync(executables);
         await RefreshHarnessProgressConnectionAsync(polling: true, provider);
         return true;
     }
 
     /// Opens the floating guide for the app the card just opened, or keeps the
-    /// one already open for it, and brings the app forward if it didn't come
-    /// forward itself. The guide outlives Settings: people often close it once
-    /// they're in the app.
-    private void OpenGuideFloat(string provider, bool bringForward = true)
+    /// one already open for it. It follows the app after Settings closes.
+    private void OpenGuideFloat(string provider)
     {
-        if (demo || engine is not { } client || HarnessModule(provider) is not { } module) return;
+        if (engine is not { } client || HarnessModule(provider) is not { } module) return;
         var area = System.Windows.Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle).WorkingArea;
-        HarnessGuideFloat.Open(provider, client, session, ui, Resources, kind => kind == "trust" ? TrustPicture(provider) : CustomConnectorPicture(), area);
-        if (bringForward) _ = AppWindows.BringForwardAsync(module.Launch?.Executables);
+        HarnessGuideFloat.Open(module, client, session, ui, Resources, settingsLight, area);
     }
 
     private static void CloseGuideFloat(string provider)
     {
         if (HarnessGuideFloat.Current is { } shown && shown.Provider == provider) shown.Close();
     }
-
-    private static void FollowGuideFloat() => HarnessGuideFloat.Follow();
 
     private async Task<bool> RetryHarnessProgressAsync(string provider)
     {
@@ -446,7 +494,7 @@ internal sealed partial class SettingsWindow
         harnessAccountOptions = options; Identify(options, id + ".account_options", ui.Text("claude.account.options")); editors.Add(options); trailing.Children.Add(options);
         options.Click += (_, _) => OpenHarnessAccountMenu(provider, id);
         harnessAccountHelp = Detail("");
-        return InfoRow(ui.Text("harness.account_row"), trailing, detail: harnessAccountHelp, id: id + ".account");
+        return InfoRow(ui.Text("provider.account"), trailing, detail: harnessAccountHelp, id: id + ".account");
     }
 
     /// The page's own module: each credits module keeps its own account and site.
@@ -486,6 +534,14 @@ internal sealed partial class SettingsWindow
         if (harnessCreditsBlock == null) return;
         var credits = engine?.LatestSnapshot?.AccountCredits?.FirstOrDefault(value => value.Provider == provider);
         var presentation = account?.Reading == null ? null : credits?.Presentation;
+        if (harnessUsage != null && harnessUsageRow != null)
+        {
+            // Signed out, the account row asks to sign in and the usage row waits for the first reading.
+            var total = presentation?.Lines.LastOrDefault();
+            harnessUsageRow.Visibility = total == null ? Visibility.Collapsed : Visibility.Visible;
+            harnessUsage.Text = total?.Value ?? ""; AutomationProperties.SetName(harnessUsage, harnessUsage.Text);
+            harnessUsage.SetResourceReference(TextBlock.ForegroundProperty, total?.Warns == true ? "SettingsWarning" : "SettingsSecondary");
+        }
         string key = System.Text.Json.JsonSerializer.Serialize(new { presentation, stale = credits?.Stale, state = account?.State, busy = account?.Busy, ui.Language, light = settingsLight });
         if (key == harnessCreditsKey) return;
         harnessCreditsKey = key;
@@ -562,9 +618,11 @@ internal sealed partial class SettingsWindow
     internal static async Task CheckHarnessAppAsync(EngineClient client, PreferencesSession session, string provider, bool polling)
     {
         if (client.IsConnectionClosed || client.LatestSnapshot?.Modules?.FirstOrDefault(value => value.Provider == provider)
-                is not { Enabled: true, ProgressConnector: true, ProgressSetup: "configured" or "missingHome" } module ||
-            (polling && module.ProgressGuide is not { Waiting: true }) ||
-            session.Current.DisabledHarnessProgress.Contains(module.Provider, StringComparer.Ordinal)) return;
+                is not { ProgressConnector: true } module) return;
+        if (module.ProgressSetup != "removalPending" &&
+            (!module.Enabled || module.ProgressSetup is not ("configured" or "missingHome") ||
+             (polling && module.ProgressGuide is not { Waiting: true }) ||
+             session.Current.DisabledHarnessProgress.Contains(module.Provider, StringComparer.Ordinal))) return;
         // The app reads its MCP file when it starts, so the card needs to know
         // whether it runs and since when. The engine reads which page it shows
         // from the app's log.
@@ -579,7 +637,7 @@ internal sealed partial class SettingsWindow
     private static async Task CheckHarnessAppOnceAsync(EngineClient client, string checkedProvider, EngineModule module)
     {
         var checkedAt = DateTime.UtcNow;
-        var (running, started) = await Task.Run(() => AppPresence(module.Launch?.Executables));
+        var (running, started) = await Task.Run(() => AppPresence(module.Launch?.Executables, provider: checkedProvider));
         // A check that ran while Pacer restarted the app, or that saw it closed
         // while Pacer opened it, is stale: it would send the card back a step.
         if (restartingHarnessApps.Contains(checkedProvider)
@@ -600,10 +658,12 @@ internal sealed partial class SettingsWindow
     }
 
     /// Whether any of the app's executables runs, and when its earliest process
-    /// started (seconds since 1970). Reads only process names and start times.
-    internal static (bool Running, double? StartedAt) AppPresence(IReadOnlyList<string>? executables)
+    /// started (seconds since 1970).
+    internal static (bool Running, double? StartedAt) AppPresence(IReadOnlyList<string>? executables, string? provider = null)
     {
         if (executables is not { Count: > 0 }) return (false, null);
+        string? verified = provider == "antigravity" ? WindowsAntigravityInstallation.Resolve() : null;
+        if (provider == "antigravity" && verified == null) return (false, null);
         bool running = false; DateTime? earliest = null;
         foreach (string name in executables.Select(path => System.IO.Path.GetFileNameWithoutExtension(path.Replace('/', '\\')))
                      .Where(name => name.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
@@ -615,6 +675,7 @@ internal sealed partial class SettingsWindow
             {
                 using (process)
                 {
+                    if (verified != null && !WindowsConversationApplication.Matches(process, verified)) continue;
                     running = true;
                     try { var start = process.StartTime.ToUniversalTime(); if (earliest == null || start < earliest) earliest = start; }
                     catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { }
@@ -637,9 +698,20 @@ internal sealed partial class SettingsWindow
         harnessAutomatic.IsEnabled = editable;
         harnessOff!.Visibility = !closed && !module.Enabled ? Visibility.Visible : Visibility.Collapsed;
         harnessSections!.Visibility = closed || module.Enabled ? Visibility.Visible : Visibility.Collapsed;
-        harnessRefresh!.Visibility = closed || module.Status == "ready" ? Visibility.Collapsed : Visibility.Visible;
-        harnessRefresh.IsEnabled = editable && !refreshingHarness;
         RefreshHarnessAccount(editable && module.Enabled);
+        if (harnessGroup != null && module.QuotaGroups is { } groups)
+        {
+            var snapshot = engine?.LatestSnapshot;
+            var reading = snapshot?.QuotaDashboard?.Providers.FirstOrDefault(value => value.Provider == module.Provider);
+            var full = snapshot?.GroupedQuota?.FirstOrDefault(value => value.Provider == module.Provider);
+            harnessQuotaAccount!.Text = full?.AccountScope != null ? ui.Text("harness.account.signed_in") : "";
+            harnessQuotaUsage!.Text = reading?.GroupWeeks?.FirstOrDefault(value => value.Id == groups.Selected)?.Remaining ?? "—";
+            harnessOpenApp!.IsEnabled = editable && !demo && module.HasApplication == true;
+            harnessQuotaRefresh!.IsEnabled = editable && module.Enabled && reading?.History?.Refreshing != true;
+            harnessGroup.IsEnabled = editable; harnessGroup.SelectedValue = groups.Selected;
+        }
+        if (harnessBackground != null)
+            harnessBackground.Visibility = !closed && module.Enabled && module.KeepsRunningInBackground == false ? Visibility.Visible : Visibility.Collapsed;
         bool progressOn = !session.Current.DisabledHarnessProgress.Contains(module.Provider, StringComparer.Ordinal);
         if (harnessProgress != null)
         {
@@ -655,13 +727,11 @@ internal sealed partial class SettingsWindow
         RefreshHarnessProgressGuide(module.Provider, guide, editable);
         if (harnessProgressPoll != null)
         {
-            bool poll = guide is { Waiting: true } && progressOn && !demo;
+            bool poll = guide is { Waiting: true } && (progressOn || guide.Stage == "removalPending") && !demo;
             if (poll && !harnessProgressPoll.IsEnabled) harnessProgressPoll.Start();
             else if (!poll) harnessProgressPoll.Stop();
         }
-        var (status, hint, tone) = closed ? (ui.Text("windows.connection.closed"), "", "neutral") : HarnessStatus(module);
-        SetStatus(harnessStatusDot, harnessState, status, tone);
-        SetHarnessText(harnessHint, hint);
+        RefreshModuleStatusRow(module.Provider + ".monitoring", module.Monitoring);
         RefreshProviderHome();
     }
 

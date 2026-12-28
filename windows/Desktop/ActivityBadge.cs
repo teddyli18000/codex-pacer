@@ -13,7 +13,7 @@ namespace CodexPacer.Windows;
 
 /// The badge's component choices: what the core shows for one task and what
 /// the ring shows while several run.
-internal sealed record BadgeOptions(bool SinglePercent = false, string MultiRing = "service", string MultiCore = "count", bool EndMark = true)
+internal sealed record BadgeOptions(bool SinglePercent = false, string MultiRing = "average", string MultiCore = "count", bool EndMark = true)
 {
     internal static BadgeOptions Default { get; } = new();
 }
@@ -42,10 +42,13 @@ public sealed class ActivityBadge : Grid
         IsHitTestVisible = false, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
     private AnimationLease? segmentBreathLoop;
     private bool segmentBreathWanted;
-    private static Brush SoftCore => PacerPalette.Overlay(18);
+    internal bool? PreviewLight { get; init; }
+    internal TaskbarInk? Taskbar { get; init; }
+    private Brush Attention => Taskbar?.Attention ?? PacerPalette.Attention;
+    private Brush SoftCore => Taskbar?.Track ?? (PreviewLight is bool light ? (light ? PacerPalette.Ink(0, 0, 0, 18) : PacerPalette.Ink(255, 255, 255, 18)) : PacerPalette.Overlay(18));
     private string? estimateProvider;
     private bool estimateWhite, segmentsShown;
-    /// How the ring reads now: orbit, estimate, average, segments or none; read by the presentation checks.
+    /// The ring shown now, including the idle track in the tray.
     internal string RingMode { get; private set; } = "none";
     /// Codex's shade in the orbit now, which follows the accent and the island's tone; read by the presentation checks.
     internal Color OrbitCodexShade => paint.CodexShade;
@@ -86,6 +89,22 @@ public sealed class ActivityBadge : Grid
     internal (bool Composed, bool FallbackClock, long Uploads, IntPtr Window) RotationScheduling => (orbit != null && rotating, spin != null, orbit?.Uploads ?? 0, orbit?.WindowHandle ?? IntPtr.Zero);
     internal void InjectOrbitDeviceLoss() => orbit?.InjectDeviceLoss();
     internal bool HasEndingMarker => ending.Visibility == Visibility.Visible;
+    /// Codex for Claude runs working for the active Claude tasks have no number:
+    /// without an estimate they join the services' comets in Codex's colour; over
+    /// an estimate Codex's light travels the stretch it has not reached, and in
+    /// segments the stretch of the Claude task the runs work for.
+    private readonly HelperLight helper = new(9, 2);
+    private readonly Grid segmentHelpers = new() { Width = 20, Height = 20, IsHitTestVisible = false,
+        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+    private readonly List<HelperLight> laneHelpers = [];
+    private int helperRuns;
+    /// Codex's light over an estimate and in each segment, and Codex's weight in the orbit; read by the presentation checks.
+    internal (double Start, double End)? HelperStretch => helper.Stretch;
+    internal bool HelperTravels => helper.Travels;
+    internal bool HelperTinted => helper.Tinted;
+    internal (double Start, double End)?[] LaneHelperStretches => laneHelpers.Select(light => light.Stretch).ToArray();
+    internal bool HelperLoops => helper.Travels || laneHelpers.Any(light => light.Travels);
+    internal int OrbitCodexWeight => previous?.Orbit.TryGetValue("codex", out int weight) == true ? weight : 0;
     /// The endless loops' rate: full while the panel is open, a recognisable but
     /// cheaper rate while only the collapsed bar shows them.
     internal const int OpenFrameRate = 30, CollapsedFrameRate = 12;
@@ -106,6 +125,7 @@ public sealed class ActivityBadge : Grid
             if (estimateFlowLoop != null && estimateFlowTo is double flow) { estimateFlowLoop.Dispose(); estimateFlowLoop = FlowLoop(flow); }
             if (estimateStepLoop != null) { estimateStepLoop.Dispose(); estimateStepLoop = BreathLoop(estimateStep); }
             if (segmentBreathLoop != null) { segmentBreathLoop.Dispose(); segmentBreathLoop = BreathLoop(segmentBreath); }
+            helper.Retime(value); foreach (var light in laneHelpers) light.Retime(value);
             if (spin != null) { spin.Dispose(); spin = SpinLoop(); }
         }
     }
@@ -124,10 +144,18 @@ public sealed class ActivityBadge : Grid
         paint.HorizontalAlignment = HorizontalAlignment.Center; paint.VerticalAlignment = VerticalAlignment.Center;
         paint.RenderTransform = rotation; paint.RenderTransformOrigin = new Point(0.5, 0.5); paint.CacheMode = new BitmapCache(2);
         clipped.Children.Add(paint);
-        estimate.Children.Add(estimateArc); estimate.Children.Add(estimateFlow); estimate.Children.Add(estimateStep);
-        Children.Add(halo); Children.Add(track); Children.Add(clipped); Children.Add(segments); Children.Add(segmentBreath); Children.Add(estimate); Children.Add(core); Children.Add(ending);
+        estimate.Children.Add(helper.Paint); estimate.Children.Add(estimateArc); estimate.Children.Add(estimateFlow); estimate.Children.Add(estimateStep);
+        Children.Add(halo); Children.Add(track); Children.Add(clipped); Children.Add(segments); Children.Add(segmentBreath); Children.Add(segmentHelpers);
+        Children.Add(estimate); Children.Add(core); Children.Add(ending);
         SizeChanged += (_, _) => UpdateClip();
-        IsVisibleChanged += (_, _) => { UpdateRotation(); if (!IsVisible) StopTransient(); UpdateSegmentBreath(); };
+        // The island updates both of its badges, then shows one: the header shown last
+        // is drawn again, so a hidden badge's loops stop and a shown badge's start.
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible) StopTransient();
+            if (lastValue != null) Update(lastValue, canAnimate, lastOptions);
+            else { UpdateRotation(); UpdateSegmentBreath(); }
+        };
         Loaded += (_, _) =>
         {
             orbitSource = PresentationSource.FromVisual(this) as HwndSource; orbitSource?.AddHook(OrbitMessage);
@@ -135,7 +163,8 @@ public sealed class ActivityBadge : Grid
         };
         Unloaded += (_, _) =>
         {
-            StopRotation(); StopTransient(); StopEstimate(); segmentBreathWanted = false; UpdateSegmentBreath(); orbit?.Dispose(); orbit = null;
+            StopRotation(); StopTransient(); StopEstimate(); segmentBreathWanted = false; UpdateSegmentBreath(); UpdateSegmentHelpers(null, false);
+            orbit?.Dispose(); orbit = null;
             if (orbitSource is { IsDisposed: false }) orbitSource.RemoveHook(OrbitMessage); orbitSource = null;
         };
     }
@@ -148,12 +177,9 @@ public sealed class ActivityBadge : Grid
         if (Math.Abs(scale - 1) < 0.0001 && LayoutTransform == Transform.Identity) return;
         LayoutTransform = Math.Abs(scale - 1) < 0.0001 ? Transform.Identity : new ScaleTransform(scale, scale);
     }
-    internal void Update(EngineHeader value, bool? animations = null, BadgeOptions? options = null)
+    private static (bool Several, bool Segments, bool Average, EngineHeader Shown, string? Percent, int Helpers)
+        Describe(EngineHeader value, BadgeOptions choice)
     {
-        var choice = options ?? BadgeOptions.Default;
-        lastValue = value; lastOptions = options;
-        canAnimate = animations ?? SystemParameters.ClientAreaAnimation;
-        bool reduce = !canAnimate;
         // Several running tasks can show their estimates instead of the services:
         // the average as one arc, or one arc per task. A request keeps the amber
         // disc. As Core's HeaderActivity.multiTaskRing: tasks without an estimate
@@ -162,27 +188,94 @@ public sealed class ActivityBadge : Grid
         // give way to the average.
         bool several = value.ActiveCount > 1 && value.Attention == null;
         bool estimates = several && choice.MultiRing != "service" && value.ProgressAverage != null;
-        segmentsShown = estimates && choice.MultiRing == "segments" && value.ProgressSegments == true && value.ProgressTasks is { Count: > 1 };
-        bool average = estimates && !segmentsShown;
-        estimateProvider = average ? value.ProgressAverageProvider : null;
-        estimateWhite = average && value.ProgressAverageProvider == null;
+        bool segments = estimates && choice.MultiRing == "segments" && value.ProgressSegments == true && value.ProgressTasks is { Count: > 1 };
+        bool average = estimates && !segments;
         var shown = average ? value with { ProgressFraction = value.ProgressAverage, ProgressStale = value.ProgressAverageStale, ProgressLongStep = false } : value;
+        // Without an estimate, Codex for Claude runs circle with the services as Codex comets.
+        int helpers = Math.Max(0, value.DelegatedRunning ?? 0);
+        if (helpers > 0 && shown.ProgressFraction == null && !segments)
+            shown = shown with { Orbit = new Dictionary<string, int>(shown.Orbit) { ["codex"] = (shown.Orbit.TryGetValue("codex", out int codex) ? codex : 0) + helpers } };
         // Only the chosen average shows its percent; segments that give way to it keep the count.
         string? percent = average && choice.MultiRing == "average" && choice.MultiCore == "percent" ? Percent(value.ProgressAverage!.Value)
             : choice.SinglePercent && value.ActiveCount == 1 && value.Attention == null && value.ProgressFraction is double single ? Percent(single) : null;
+        return (several, segments, average, shown, percent, helpers);
+    }
+
+    internal static object StaticSignature(EngineHeader value, BadgeOptions choice, TaskbarInk ink)
+    {
+        var (several, segments, average, shown, percent, helpers) = Describe(value, choice);
+        string? symbol = percent == null ? value.CoreSymbol : null;
+        if (symbol?.EndsWith(".circle", StringComparison.Ordinal) == true) symbol = symbol[..^7];
+        string? count = percent == null && symbol == null && value.ActiveCount > 0 ? value.ActiveCountText ?? "—" : null;
+        bool attention = value.Attention != null;
+        Color? tint = (value.EndingIsCore && !attention || choice.EndMark && value.Ending != null && !value.EndingIsCore)
+            ? ((SolidColorBrush)EndingInk(value, ink)).Color : null;
+        object ring;
+        if (segments)
+        {
+            var tasks = value.ProgressTasks!;
+            double span = (1 - SegmentPaint.Gap * tasks.Count) / tasks.Count;
+            ring = ("segments", string.Join("|", tasks.Select(task =>
+            {
+                double segmentFraction = task.Fraction ?? 0;
+                var fill = segmentFraction > .002 ? ink.Provider(task.Provider) : null;
+                var helper = task.Helpers is > 0 ? HelperLight.Free(segmentFraction * span, span) : null;
+                return FormattableString.Invariant($"{fill}:{(fill != null ? segmentFraction : 0)}:{(fill != null && task.Stale)}:{helper?.Start}");
+            })));
+        }
+        else if (shown.ProgressFraction is double fraction)
+        {
+            string? provider = average ? value.ProgressAverageProvider : shown.Orbit.FirstOrDefault(pair => pair.Value > 0).Key;
+            bool step = shown.ProgressLongStep == true && fraction < .9995;
+            bool helper = helpers > 0 && HelperLight.Free(fraction + (shown.ProgressLongStep == true ? EstimatePaint.StepLengths[0] : 0), 1) != null;
+            ring = ("estimate", fraction, shown.ProgressStale == true, step, helper,
+                ((SolidColorBrush)(provider == null ? ink.Neutral : ink.Provider(provider))).Color);
+        }
+        else ring = ("orbit", OrbitPaint.StaticSignature(shown.Orbit, ink));
+        return (percent, symbol, count, attention, value.EndingIsCore, tint, several && (count != null || percent != null),
+            percent == null && value.CoreSymbol == null && value.ActiveCount >= 10, TaskbarLayout.Busy(value), ring);
+    }
+
+    internal void Update(EngineHeader value, bool? animations = null, BadgeOptions? options = null)
+    {
+        var choice = options ?? BadgeOptions.Default;
+        lastValue = value; lastOptions = options;
+        canAnimate = animations ?? SystemParameters.ClientAreaAnimation;
+        bool reduce = !canAnimate;
+        var (several, segmentsActive, average, shown, percent, helpers) = Describe(value, choice);
+        segmentsShown = segmentsActive; helperRuns = helpers;
+        estimateProvider = average ? value.ProgressAverageProvider : null;
+        estimateWhite = average && value.ProgressAverageProvider == null;
         Width = percent == null && value.CoreSymbol == null && value.ActiveCount >= 10 ? 27 : 20;
-        paint.Update(value.Orbit, !reduce);
-        track.BorderBrush = PacerPalette.Overlay(26);
+        paint.Update(shown.Orbit, !reduce, Taskbar);
+        estimateArc.PreviewTrack = PreviewLight is bool tone ? (tone ? Colors.Black : Colors.White) : null;
+        estimateArc.Taskbar = Taskbar;
+        bool idleTrack = Taskbar != null && !TaskbarLayout.Busy(value);
+        if (Taskbar != null)
+        {
+            track.BorderBrush = idleTrack ? Taskbar.Neutral : Taskbar.Track;
+            track.Opacity = idleTrack ? .22 : 1;
+            track.BorderThickness = new Thickness(idleTrack ? 2 : 1.5);
+            paint.CacheMode = null;
+            ending.BorderBrush = Taskbar.Background;
+            segments.Taskbar = segmentBreath.Taskbar = Taskbar;
+        }
+        else track.BorderBrush = PacerPalette.Overlay(26);
         segments.Update(segmentsShown ? value.ProgressTasks : null); segmentBreath.Update(segmentsShown ? value.ProgressTasks : null);
-        segments.Visibility = segmentBreath.Visibility = segmentsShown ? Visibility.Visible : Visibility.Collapsed;
+        segments.Visibility = segmentBreath.Visibility = segmentHelpers.Visibility = segmentsShown ? Visibility.Visible : Visibility.Collapsed;
         segmentBreathWanted = segmentsShown && !reduce && value.ProgressTasks!.Any(task => task.Fraction == null);
         UpdateSegmentBreath();
-        bool hasOrbit = value.Orbit.Values.Any(count => count > 0) && shown.ProgressFraction == null && !segmentsShown;
-        track.Visibility = clipped.Visibility = hasOrbit ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSegmentHelpers(segmentsShown ? value.ProgressTasks : null, !reduce);
+        bool hasOrbit = shown.Orbit.Values.Any(count => count > 0) && shown.ProgressFraction == null && !segmentsShown;
+        track.Visibility = hasOrbit || idleTrack ? Visibility.Visible : Visibility.Collapsed;
+        clipped.Visibility = hasOrbit ? Visibility.Visible : Visibility.Collapsed;
         UpdateEstimate(shown, !reduce);
-        RingMode = segmentsShown ? "segments" : average ? "average" : shown.ProgressFraction != null ? "estimate" : hasOrbit ? "orbit" : "none";
+        RingMode = segmentsShown ? "segments" : average ? "average" : shown.ProgressFraction != null ? "estimate"
+            : hasOrbit ? "orbit" : idleTrack ? "idle" : "none";
         // Everything ended: a solid disc in the ending's colour under a dark mark, as the rows draw it.
-        Brush ink = value.Attention != null ? PacerPalette.Ink(66, 38, 5) : value.EndingIsCore ? EndingMarkInk : PacerPalette.Primary;
+        Brush ink = value.Attention != null ? Taskbar?.Light == true ? Brushes.White : PacerPalette.Ink(66, 38, 5)
+            : value.EndingIsCore ? Taskbar?.Light == true ? Brushes.White : EndingMarkInk
+            : Taskbar?.Neutral ?? (PreviewLight is bool light ? (light ? Brushes.Black : Brushes.White) : PacerPalette.Primary);
         bool solid = value.Attention != null || value.EndingIsCore;
         core.Height = core.MinWidth = solid ? 17 : 15; core.CornerRadius = new CornerRadius(solid ? 8.5 : 7.5);
         // The core is rebuilt only when what it draws changes; a new rate or
@@ -203,7 +296,7 @@ public sealed class ActivityBadge : Grid
             else if (count != null)
                 core.Child = new TextBlock { Text = count, FontSize = 10, FontWeight = FontWeights.Bold,
                     Foreground = ink, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            else core.Child = new Ellipse { Fill = PacerPalette.Tertiary, Width = 5, Height = 5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            else core.Child = new Ellipse { Fill = Taskbar?.Neutral ?? PacerPalette.Tertiary, Width = 5, Height = 5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             if (endingTint is Color tint)
             {
                 core.Background = new LinearGradientBrush(Color.FromRgb((byte)(tint.R + (255 - tint.R) * 0.28), (byte)(tint.G + (255 - tint.G) * 0.28), (byte)(tint.B + (255 - tint.B) * 0.28)), tint, 90);
@@ -213,10 +306,10 @@ public sealed class ActivityBadge : Grid
                 var face = new Grid(); face.Children.Add(sheen); if (mark != null) face.Children.Add(mark); core.Child = face;
             }
             // Several tasks: the count sits on a faint disc so it reads steadily over the ring.
-            else core.Background = value.Attention != null ? PacerPalette.Attention : several && core.Child is TextBlock ? SoftCore : Brushes.Transparent;
+            else core.Background = value.Attention != null ? Attention : several && core.Child is TextBlock ? SoftCore : Brushes.Transparent;
         }
         core.BorderBrush = Brushes.Transparent; core.BorderThickness = new Thickness(0);
-        halo.Stroke = PacerPalette.Attention;
+        halo.Stroke = Attention;
         halo.Visibility = value.Attention != null ? Visibility.Visible : Visibility.Collapsed;
         ending.Background = EndingInk(value);
         ending.Visibility = choice.EndMark && value.Ending != null && !value.EndingIsCore ? Visibility.Visible : Visibility.Collapsed;
@@ -238,10 +331,13 @@ public sealed class ActivityBadge : Grid
         bool shows = value.ProgressFraction != null, showed = previous?.ProgressFraction != null;
         // The average of several services is white; one service keeps its colour.
         string? provider = estimateWhite ? null : estimateProvider ?? value.Orbit.Where(pair => pair.Value > 0).Select(pair => pair.Key).FirstOrDefault();
-        var tint = provider != null && PacerPalette.Provider(provider) is SolidColorBrush brush ? brush.Color : PacerPalette.Neutral;
+        var shade = provider != null ? Taskbar?.Provider(provider) ?? (PreviewLight is bool light ? PacerPalette.ProviderShade(provider, light) : PacerPalette.Provider(provider))
+            : Taskbar?.Neutral;
+        var tint = shade is SolidColorBrush brush ? brush.Color : PacerPalette.Neutral;
         estimateArc.Ink = estimateStep.Ink = tint;
         if (!shows)
         {
+            helper.Stop();
             if (!showed) { estimate.Visibility = Visibility.Collapsed; return; }
             StopEstimate();
             if (!animate) { estimate.Visibility = Visibility.Collapsed; estimate.Opacity = 0; return; }
@@ -270,10 +366,13 @@ public sealed class ActivityBadge : Grid
         double? flow = live && !longStep && !stale && target is > 0.04 and < 0.9995 ? target : null;
         if (flow != estimateFlowTo)
         {
-            estimateFlowLoop?.Dispose(); estimateFlowLoop = null; estimateFlow.BeginAnimation(EstimatePaint.FrontProperty, null);
+            estimateFlowLoop?.Dispose(); estimateFlowLoop = null; estimateFlow.BeginAnimation(EstimatePaint.FlowHeadProperty, null);
             estimateFlowTo = flow; estimateFlow.Flowing = flow != null;
             if (flow is double fraction) estimateFlowLoop = FlowLoop(fraction);
         }
+        // Codex's light keeps clear of the head, and of a long step's breath past it.
+        double breath = longStep ? EstimatePaint.StepLengths[0] : 0;
+        helper.Set(helperRuns > 0 ? HelperLight.Free(target + breath, 1) : null, animate, live, frameRate, Taskbar);
         bool step = longStep && target < 0.9995;
         if (live && step != (estimateStepLoop != null) || !live && estimateStepLoop != null)
         {
@@ -283,17 +382,8 @@ public sealed class ActivityBadge : Grid
         if (estimateStepLoop == null) estimateStep.Opacity = step ? 0.55 : 0;
     }
     /// One run of light from the arc's start out through its head, then a rest, on the shared clock.
-    private AnimationLease FlowLoop(double fraction)
-    {
-        double reach = fraction + EstimatePaint.FlowLengths[0];
-        var run = new DoubleAnimationUsingKeyFrames { Duration = TimeSpan.FromSeconds(EstimatePaint.FlowPeriod), RepeatBehavior = RepeatBehavior.Forever,
-            BeginTime = TimeSpan.FromSeconds(-(TaskProgressRing.Now % EstimatePaint.FlowPeriod)) };
-        run.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-        run.KeyFrames.Add(new LinearDoubleKeyFrame(reach, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(EstimatePaint.FlowTravel))));
-        run.KeyFrames.Add(new DiscreteDoubleKeyFrame(reach, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(EstimatePaint.FlowPeriod))));
-        Timeline.SetDesiredFrameRate(run, frameRate);
-        return new AnimationLease(run, clock => estimateFlow.ApplyAnimationClock(EstimatePaint.FrontProperty, clock));
-    }
+    private AnimationLease FlowLoop(double fraction) => new(EstimatePaint.Travel(0, fraction, TaskProgressRing.Now, frameRate),
+        clock => estimateFlow.ApplyAnimationClock(EstimatePaint.FlowHeadProperty, clock));
     private AnimationLease BreathLoop(UIElement target) => new(StepBreath(TaskProgressRing.Now, frameRate), clock => target.ApplyAnimationClock(OpacityProperty, clock));
     /// The fallback rotation without the compositor, on the shared clock.
     private AnimationLease SpinLoop()
@@ -328,10 +418,27 @@ public sealed class ActivityBadge : Grid
     private void StopEstimate()
     {
         estimateSweep?.Dispose(); estimateSweep = null; estimateFlowLoop?.Dispose(); estimateFlowLoop = null; estimateStepLoop?.Dispose(); estimateStepLoop = null;
-        estimateFlowTo = null; estimateFlow.Flowing = false; estimateFlow.BeginAnimation(EstimatePaint.FrontProperty, null); estimateStep.BeginAnimation(OpacityProperty, null);
+        estimateFlowTo = null; estimateFlow.Flowing = false; estimateFlow.BeginAnimation(EstimatePaint.FlowHeadProperty, null); estimateStep.BeginAnimation(OpacityProperty, null);
+        helper.Stop();
     }
-    private static Brush EndingInk(EngineHeader value) => value.Ending == "xmark.circle" ? PacerPalette.Danger
-        : value.Ending == "pause.circle" ? PacerPalette.Paused : PacerPalette.Provider(value.EndingProvider);
+    /// In segments, Codex's light travels the free stretch of each task its runs
+    /// work for, measured in the whole circle so it keeps its size in a short arc.
+    private void UpdateSegmentHelpers(IReadOnlyList<EngineTaskShare>? tasks, bool animate)
+    {
+        int count = tasks?.Count ?? 0;
+        while (laneHelpers.Count < count) { var light = new HelperLight(SegmentPaint.Radius, SegmentPaint.Stroke); laneHelpers.Add(light); segmentHelpers.Children.Add(light.Paint); }
+        while (laneHelpers.Count > count) { var light = laneHelpers[^1]; light.Stop(); laneHelpers.RemoveAt(laneHelpers.Count - 1); segmentHelpers.Children.Remove(light.Paint); }
+        double span = (1 - SegmentPaint.Gap * count) / Math.Max(1, count);
+        for (int index = 0; index < count; index++)
+        {
+            double start = SegmentPaint.Gap / 2 + index * (span + SegmentPaint.Gap), fill = Math.Clamp(tasks![index].Fraction ?? 0, 0, 1);
+            laneHelpers[index].Set(tasks[index].Helpers is > 0 ? HelperLight.Free(start + fill * span, start + span) : null, animate, animate && IsVisible, frameRate, Taskbar);
+        }
+    }
+    private Brush EndingInk(EngineHeader value) => EndingInk(value, Taskbar);
+    private static Brush EndingInk(EngineHeader value, TaskbarInk? ink) => value.Ending == "xmark.circle" ? ink?.Danger ?? PacerPalette.Danger
+        : value.Ending == "pause.circle" ? ink?.Paused ?? PacerPalette.Paused
+        : ink?.Provider(value.EndingProvider ?? "codex") ?? PacerPalette.Provider(value.EndingProvider);
     private static Brush WithAlpha(Brush ink, byte alpha)
     {
         var color = ((SolidColorBrush)ink).Color;
@@ -434,9 +541,12 @@ public sealed class ActivityBadge : Grid
 internal sealed class SegmentPaint : FrameworkElement
 {
     private EngineTaskShare[] tasks = [];
+    /// The arcs' radius and width, and the gap between two arcs as a share of the circle.
+    internal const double Radius = 8.6, Stroke = 1.8, Gap = 18.0 / 360;
     internal int Count => tasks.Length;
     /// The breathing layer: only the whole segments of tasks without an estimate.
     internal bool Breathing { get; init; }
+    internal TaskbarInk? Taskbar { get; set; }
     internal void Update(IReadOnlyList<EngineTaskShare>? value)
     {
         var next = value?.ToArray() ?? [];
@@ -448,18 +558,19 @@ internal sealed class SegmentPaint : FrameworkElement
         int count = tasks.Length;
         if (count < 2) return;
         var center = new Point(ActualWidth / 2, ActualHeight / 2);
-        const double radius = 8.6, stroke = 1.8, gap = 18.0 / 360;
+        const double radius = Radius, stroke = Stroke, gap = Gap;
         double span = (1 - gap * count) / count;
         for (int index = 0; index < count; index++)
         {
-            var color = PacerPalette.Provider(tasks[index].Provider) is SolidColorBrush brush ? brush.Color : PacerPalette.Neutral;
+            var color = (Taskbar?.Provider(tasks[index].Provider) ?? PacerPalette.Provider(tasks[index].Provider)) is SolidColorBrush brush ? brush.Color : PacerPalette.Neutral;
             double start = gap / 2 + index * (span + gap);
             if (Breathing)
             {
                 if (tasks[index].Fraction == null) drawing.DrawGeometry(null, Pen(color), EstimatePaint.Arc(center, radius, start, start + span));
                 continue;
             }
-            drawing.DrawGeometry(null, Pen(EstimatePaint.WithAlpha(color, 0.26)), EstimatePaint.Arc(center, radius, start, start + span));
+            var track = Taskbar?.Track is SolidColorBrush ink ? ink.Color : EstimatePaint.WithAlpha(color, 0.26);
+            drawing.DrawGeometry(null, Pen(track), EstimatePaint.Arc(center, radius, start, start + span));
             if (tasks[index].Fraction is not double fraction || fraction <= 0.002) continue;
             // An estimate that has not changed for two minutes fades.
             drawing.PushOpacity(tasks[index].Stale ? 0.45 : 1);
@@ -485,15 +596,15 @@ internal sealed class OrbitPaint : FrameworkElement
     /// While a change of services eases between its stops.
     internal bool Transitioning => (double)GetValue(ProgressProperty) < 1;
     internal OrbitPaint() { SizeChanged += (_, _) => Changed?.Invoke(); Unloaded += (_, _) => { transition?.Dispose(); transition = null; }; }
-    internal void Update(IReadOnlyDictionary<string, int> values, bool animate)
+    internal void Update(IReadOnlyDictionary<string, int> values, bool animate, TaskbarInk? taskbar = null)
     {
         // The services' shades follow the accent and the island's tone, so a new shade redraws the same weights.
-        var now = (Shade("codex"), Shade("claude"), Shade("deepseek"), PacerPalette.Neutral);
+        var now = (Shade("codex", taskbar), Shade("claude", taskbar), Shade("deepseek", taskbar), (taskbar?.Neutral as SolidColorBrush)?.Color ?? PacerPalette.Neutral);
         if (weights != null && animated == animate && shades == now && weights.Count == values.Count && weights.All(pair => values.TryGetValue(pair.Key, out int count) && count == pair.Value)) return;
         shades = now;
         var shown = Current();
         CodexShade = now.Item1;
-        var next = Stops(values, animate);
+        var next = Stops(values, animate, taskbar);
         bool ease = animated && animate && shown.Length == next.Length && shown.Length > 0;
         weights = values; animated = animate; from = shown; to = next;
         transition?.Dispose(); transition = null;
@@ -516,11 +627,11 @@ internal sealed class OrbitPaint : FrameworkElement
     }
     /// Codex's shade in the orbit now; read by the presentation checks.
     internal Color CodexShade { get; private set; }
-    private static Color Shade(string provider) => ((SolidColorBrush)PacerPalette.Provider(provider)).Color;
+    private static Color Shade(string provider, TaskbarInk? taskbar) => ((SolidColorBrush)(taskbar?.Provider(provider) ?? PacerPalette.Provider(provider))).Color;
     private static Color Mix(Color a, Color b, double t) => Color.FromArgb(
         (byte)Math.Clamp(Math.Round(a.A + (b.A - a.A) * t), 0, 255), (byte)Math.Clamp(Math.Round(a.R + (b.R - a.R) * t), 0, 255),
         (byte)Math.Clamp(Math.Round(a.G + (b.G - a.G) * t), 0, 255), (byte)Math.Clamp(Math.Round(a.B + (b.B - a.B) * t), 0, 255));
-    private static Stop[] Stops(IReadOnlyDictionary<string, int> weights, bool animate)
+    private static Stop[] Stops(IReadOnlyDictionary<string, int> weights, bool animate, TaskbarInk? taskbar)
     {
         var builtIn = DesktopPreferences.LegacyProviders;
         var providers = builtIn.Concat(weights.Keys.Where(id => !builtIn.Contains(id)).OrderBy(id => id, StringComparer.Ordinal)).ToArray();
@@ -531,7 +642,7 @@ internal sealed class OrbitPaint : FrameworkElement
         var stops = new List<Stop>();
         foreach (string provider in providers)
         {
-            var color = ((SolidColorBrush)PacerPalette.Provider(provider)).Color;
+            var color = Shade(provider, taskbar);
             var clear = Color.FromArgb(0, color.R, color.G, color.B);
             int weight = Weight(provider);
             if (!animate)
@@ -546,6 +657,8 @@ internal sealed class OrbitPaint : FrameworkElement
         }
         return stops.ToArray();
     }
+    internal static string StaticSignature(IReadOnlyDictionary<string, int> weights, TaskbarInk ink) =>
+        string.Join("|", Stops(weights, false, ink).Select(stop => FormattableString.Invariant($"{stop.Position:R}:{stop.Color}")));
     protected override void OnRender(DrawingContext drawing)
         => Draw(drawing, ActualWidth, ActualHeight);
     internal RenderTargetBitmap Bitmap(double scale)

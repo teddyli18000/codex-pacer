@@ -50,24 +50,30 @@
   </Style>
  </Window.Resources>
  <Grid Background="Transparent">
+ <!-- A layered HWND passes fully transparent pixels through to the desktop. -->
+ <Border x:Name="AlertHoverArea" Visibility="Collapsed" Background="#01000000"
+  HorizontalAlignment="Left" VerticalAlignment="Top" MouseEnter="OnMouseEnter" MouseLeave="OnMouseLeave">
+  <Border.RenderTransform><TranslateTransform x:Name="AlertHoverOffset"/></Border.RenderTransform>
+ </Border>
  <Border x:Name="Shell" Background="#000000" CornerRadius="19" HorizontalAlignment="Left" VerticalAlignment="Top" MouseEnter="OnMouseEnter" MouseLeave="OnMouseLeave">
   <Border.RenderTransform><TranslateTransform x:Name="ShellOffset"/></Border.RenderTransform>
-  <Grid>
+  <Grid Width="{Binding Width, ElementName=Shell}" Height="{Binding Height, ElementName=Shell}">
    <!-- The attached glass header turns black edge to edge, behind the header's inset content. -->
    <Border x:Name="HeaderBand" Height="{Binding ActualHeight, ElementName=Header}" VerticalAlignment="Top" IsHitTestVisible="False"/>
+   <Rectangle x:Name="HandleFill" IsHitTestVisible="False" Opacity="0"/>
    <!-- Sizes here are the standard bar's; the chosen bar size sets them at run time. -->
-   <Grid x:Name="Header" Height="36" Margin="13,0" VerticalAlignment="Top" Cursor="Hand" Background="Transparent">
-    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-    <Button x:Name="HeaderAction" Grid.ColumnSpan="3" Style="{StaticResource IslandMainAction}" Click="OnMainAction" KeyboardNavigation.TabIndex="0"/>
-    <StackPanel x:Name="HeaderLeading" Orientation="Horizontal" VerticalAlignment="Center">
-     <local:ActivityBadge x:Name="Badge"/>
-    </StackPanel>
-    <Border x:Name="HeaderDivider" Grid.Column="1" Width="1" Height="14" Background="{DynamicResource Island.Overlay16}" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False"/>
-    <StackPanel x:Name="HeaderTrailing" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-     <local:CompactWarningsView x:Name="WarningGlyphs" VerticalAlignment="Center"/>
-     <local:CompactQuotaGlyph x:Name="QuotaGlyph" Width="20" Height="20" VerticalAlignment="Center"/>
-     <local:AlternatingQuotaText x:Name="QuotaLabel" FontSize="13" VerticalAlignment="Center"/>
-    </StackPanel>
+   <Grid x:Name="Header" Height="36" VerticalAlignment="Top" Cursor="Hand" Background="Transparent">
+    <Grid x:Name="HeaderContent" Margin="13,0">
+     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <Button x:Name="HeaderAction" Grid.ColumnSpan="3" Style="{StaticResource IslandMainAction}" Click="OnMainAction" KeyboardNavigation.TabIndex="0"/>
+     <StackPanel x:Name="HeaderLeading" Orientation="Horizontal" VerticalAlignment="Center">
+      <local:ActivityBadge x:Name="Badge"/>
+     </StackPanel>
+     <Border x:Name="HeaderDivider" Grid.Column="1" Width="1" Height="14" Background="{DynamicResource Island.Overlay16}" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False"/>
+     <StackPanel x:Name="HeaderTrailing" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+      <local:CompactWarningsView x:Name="WarningGlyphs" VerticalAlignment="Center"/>
+     </StackPanel>
+    </Grid>
    </Grid>
    <Grid x:Name="Strip" Width="32" Visibility="Collapsed" Cursor="Hand" Background="Transparent">
     <Button x:Name="StripAction" Style="{StaticResource IslandMainAction}" Click="OnMainAction" KeyboardNavigation.TabIndex="0"/>
@@ -77,8 +83,6 @@
     <Border x:Name="StripDivider" Width="14" Height="1" Background="{DynamicResource Island.Overlay16}" VerticalAlignment="Bottom" HorizontalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False"/>
     <StackPanel x:Name="StripTrailing" VerticalAlignment="Bottom" Margin="0,0,0,10" HorizontalAlignment="Center">
      <local:CompactWarningsView x:Name="StripWarnings" Orientation="Vertical" HorizontalAlignment="Center"/>
-     <local:CompactQuotaGlyph x:Name="StripQuotaGlyph" Width="20" Height="20" HorizontalAlignment="Center"/>
-     <local:AlternatingQuotaText x:Name="StripQuota" FontSize="11.5" HorizontalAlignment="Center"/>
     </StackPanel>
    </Grid>
    <!-- The material's fine edge along the free sides, above the content's own edges. -->
@@ -118,6 +122,9 @@
         </Button>
         <Button x:Name="PinButton" Style="{StaticResource IconButton}" Click="OnPin">
          <local:IconGlyph Symbol="pin" Width="14" Height="14" Ink="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+        </Button>
+        <Button x:Name="RecenterButton" Style="{StaticResource IconButton}" Click="OnRecenter" Visibility="Collapsed">
+         <local:IconGlyph Symbol="arrow.up.to.line" Width="14" Height="14" Ink="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
         </Button>
         <Button x:Name="SettingsButton" Style="{StaticResource IconButton}" Click="OnSettings">
          <local:IconGlyph Symbol="gearshape" Width="14" Height="14" Ink="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
@@ -164,6 +171,12 @@
      </StackPanel>
     </ScrollViewer>
    </local:RevealHost>
+   <local:RevealHost Panel.ZIndex="4" IsHitTestVisible="False"><Canvas x:Name="AlertLayers"/></local:RevealHost>
+   <Button x:Name="AlertAction" Visibility="Collapsed" Panel.ZIndex="7" Style="{StaticResource IslandMainAction}"
+    AutomationProperties.AutomationId="island.alert" Cursor="Hand" Click="OnAlertAction"/>
+   <Button x:Name="HiddenAction" Visibility="Collapsed" Panel.ZIndex="6" Style="{StaticResource IslandMainAction}"
+    AutomationProperties.AutomationId="island.hidden" Click="OnHiddenAction"
+    PreviewMouseDown="OnHiddenPointerButton" PreviewMouseUp="OnHiddenPointerButton"/>
   </Grid>
  </Border>
  </Grid>

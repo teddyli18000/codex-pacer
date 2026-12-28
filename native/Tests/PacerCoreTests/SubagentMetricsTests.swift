@@ -107,18 +107,22 @@ final class SubagentMetricsTests: XCTestCase {
         var parent = measured(1)
         live(&parent, "subagents/updated", 30, ["states": [id(2): "running"]])
         let reader = LocalActivityReader()
+        try CodexHookFixture.announceAll(home: home, at: start.addingTimeInterval(31))
         let projected = await reader.read(home: home, now: start.addingTimeInterval(31), phaseAwareRate: true,
                                           subagentStates: parent.subagentStates)
         XCTAssertEqual(projected.activities.first?.phase, .running, "A new parent activation still shows immediately")
+        try CodexHookFixture.announceAll(home: home, at: start.addingTimeInterval(32))
         let restored = await reader.read(home: home, now: start.addingTimeInterval(32), phaseAwareRate: true,
                                          metricsOnly: true, subagentStates: [:])
         XCTAssertEqual(restored.activities.first?.phase, .completed, "Removing a hint must reveal the unchanged log ending")
         XCTAssertEqual(restored.activities.first?.phaseChangedAt, start.addingTimeInterval(20))
         try append(40, ["type": "task_started", "turn_id": "second"])
+        try CodexHookFixture.announceAll(home: home, at: start.addingTimeInterval(41))
         let running = await reader.read(home: home, now: start.addingTimeInterval(41), phaseAwareRate: true)
         XCTAssertEqual(running.activities.first?.turnID, "second")
         XCTAssertEqual(running.activities.first?.phase, .running)
         try append(50, ["type": "task_complete", "turn_id": "second"])
+        try CodexHookFixture.announceAll(home: home, at: start.addingTimeInterval(51))
         let finished = await reader.read(home: home, now: start.addingTimeInterval(51), phaseAwareRate: true,
                                          subagentStates: parent.subagentStates)
         XCTAssertEqual(finished.activities.first?.phase, .completed, "The earlier hint cannot revive the next ending either")
@@ -165,29 +169,37 @@ final class SubagentMetricsTests: XCTestCase {
         var parent = measured(1)
         live(&parent, "subagents/updated", 20, ["states": [id(2): "completed"]])
         let reader = LocalActivityReader()
+        try CodexHookFixture.announceAll(home: home, at: start.addingTimeInterval(21))
         let ended = await reader.read(home: home, now: start.addingTimeInterval(21), phaseAwareRate: true,
                                       subagentStates: parent.subagentStates)
         XCTAssertEqual(ended.activities.first?.phase, .completed)
+        try CodexHookFixture.announceAll(home: home, at: start.addingTimeInterval(22))
         let retained = await reader.read(home: home, now: start.addingTimeInterval(22), phaseAwareRate: true,
                                          metricsOnly: true, subagentStates: [:])
         XCTAssertEqual(retained.activities.first?.phase, .completed, "Releasing the parent cannot discard confirmed terminal evidence")
         XCTAssertEqual(retained.activities.first?.phaseChangedAt, start.addingTimeInterval(20))
         try append(30, turn: "second")
+        try CodexHookFixture.announceAll(home: home, at: start.addingTimeInterval(31))
         let resumed = await reader.read(home: home, now: start.addingTimeInterval(31), phaseAwareRate: true,
                                         subagentStates: parent.subagentStates)
         XCTAssertEqual(resumed.activities.first?.phase, .running)
         XCTAssertEqual(resumed.activities.first?.turnID, "second")
         XCTAssertEqual(resumed.activities.first?.turnStartedAt, start.addingTimeInterval(30))
     }
-    func testLogParentMetadataIsNumericOnlyAndSurvivesSourceMerge() throws {
+    func testLogParentComesOnlyFromParentIDAndDisplayTaskNameSurvivesSourceMerge() throws {
         var log = measured(2)
-        let bytes = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": id(2), "source": ["subagent": ["thread_spawn": ["parent_thread_id": id(1), "agent_path": "PRIVATE", "agent_nickname": "PRIVATE"]]]]])
+        let bytes = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": id(2), "source": ["subagent": ["thread_spawn": ["parent_thread_id": id(1), "agent_path": "/PRIVATE/check_rows", "agent_nickname": "Linnaeus", "agent_role": "explorer"]]]]])
         log.consume(bytes)
         XCTAssertEqual(log.parentThreadID, id(1))
         var stream = SessionActivity(id: id(2), phaseAwareRate: true)
         live(&stream, "turn/started", 12, turn: "new")
         let merged = try XCTUnwrap(ActivitySourceMerger.merge(logged: [log], streamed: [stream]).first)
         XCTAssertEqual(merged.parentThreadID, id(1))
+        let line = ActivityTaskRowPresentation.subagentLine(merged, options: .init(), at: start)
+        XCTAssertEqual(line.typeTag, "Check rows", "The task name is the tag, as Codex's own list writes it")
+        XCTAssertEqual(line.nameTag, "explorer", "A role other than the default follows it")
+        XCTAssertEqual(line.title, line.row.status, "The line says what the subagent is doing now")
+        XCTAssertFalse(line.accessibilityText.contains("Linnaeus"), "Codex's nickname is not shown")
         XCTAssertEqual(merged.displayedOutputEstimate(at: start.addingTimeInterval(12))?.value, 60)
         XCTAssertTrue(merged.displayedRateIsEstimated(at: start.addingTimeInterval(12)))
         XCTAssertNil(merged.responsePerformance)
@@ -230,98 +242,46 @@ final class SubagentMetricsTests: XCTestCase {
         XCTAssertEqual(grouped.first?.runningSubagentCount, 1)
         XCTAssertEqual(grouped.first?.displayedRate(at: start.addingTimeInterval(11))?.value, 80)
     }
-    func testNativeCollaborationDiscoversChildrenAndDropsPromptAndAgentMessages() throws {
-        var messages: [[String: Any]] = []
-        var session = try NativeDesktopSession(hosts: ["local"]) { messages.append($0) }
-        try session.discover([.init(host: "local", thread: id(1))])
-        func receive(_ value: [String: Any]) throws { try session.receive(JSONSerialization.data(withJSONObject: value), at: start) }
-        try receive(["type": "response", "method": "initialize", "resultType": "success", "result": ["clientId": id(9)]])
-        try receive(["type": "broadcast", "method": "thread-stream-state-changed", "version": 11, "sourceClientId": id(8), "params": ["hostId": "local", "conversationId": id(1), "change": ["type": "snapshot", "revision": 0, "conversationState": ["turns": [["turnId": "turn", "status": "inProgress", "items": [["id": "spawn", "type": "collabAgentToolCall", "status": "inProgress", "receiverThreadIds": [id(2), id(3), id(2)], "prompt": "PRIVATE", "agentsStates": [id(2): ["status": "running", "message": "PRIVATE"]]]]]]]]]])
-        let follows = messages.filter { $0["method"] as? String == "thread-stream-following-changed" }.compactMap { ($0["params"] as? [String: Any])?["conversationId"] as? String }
-        XCTAssertEqual(Set(follows), Set([id(1), id(2), id(3)]))
-        try session.publishEvents()
-        XCTAssertFalse(String(describing: session.takeFrames().map { String(decoding: $0, as: UTF8.self) }).contains("PRIVATE"))
+
+    func testASubagentAddsItsSpeedOnlyWhileItWrites() throws {
+        var parent = measured(1), child = measured(2, parent: 1, tokens: 300)
+        let at11 = start.addingTimeInterval(11), at40 = start.addingTimeInterval(40)
+        XCTAssertEqual(ActivityTaskGroup.make([parent, child]).first?.displayedRate(at: at11)?.value, 90)
+        // Still writing, though its last speed is old: it counts.
+        XCTAssertEqual(ActivityTaskGroup.make([parent, child]).first?.displayedRate(at: at40)?.value, 90)
+        // Waiting on its own tool with an old speed: only the task's own speed is left.
+        live(&child, "item/started", 12, ["itemId": "child-tool", "itemType": "commandExecution"])
+        XCTAssertEqual(ActivityTaskGroup.make([parent, child]).first?.displayedRate(at: at40)?.value, 60)
+        XCTAssertEqual(ActivityOverview(activities: [parent, child], at: at40).displayedRate, 60)
+        // Finished: it adds nothing, also once the task itself is done.
+        live(&child, "turn/completed", 41, ["status": "completed"])
+        XCTAssertEqual(ActivityTaskGroup.make([parent, child]).first?.displayedRate(at: start.addingTimeInterval(42))?.value, 60)
+        live(&parent, "turn/completed", 43, ["status": "completed"])
+        XCTAssertEqual(ActivityTaskGroup.make([parent, child]).first?.displayedRate(at: start.addingTimeInterval(44))?.value, 60)
     }
-    func testDesktopSubAgentActivityCompletesAndReactivatesWithoutChildSnapshots() throws {
-        var projection = DesktopWireProjection(threadID: id(1))
-        var state = RuntimeEventState(sourceID: nil, sourceName: nil)
-        state.consume(["kind": "status", "connected": true])
-        func consume(_ value: [String: Any], at second: Double) throws {
-            let view = try JSONFieldView.document(JSONSerialization.data(withJSONObject: value))
-            let events = try projection.consume(view, owner: "owner", at: start.addingTimeInterval(second))
-            XCTAssertFalse(String(describing: events).contains("PRIVATE"))
-            state.consume(["kind": "runtimeBatch", "events": events])
+
+    func testCodexSpawnTagsItsTaskNameAndRoleAndTitlesItsState() throws {
+        func header(_ spawn: [String: Any]) throws -> SessionActivity {
+            var log = SessionActivity(id: id(2), phaseAwareRate: true)
+            log.consume(try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": id(2), "cwd": "/synthetic/project",
+                "source": ["subagent": ["thread_spawn": spawn.merging(["parent_thread_id": id(1)]) { old, _ in old }]]]]))
+            return log
         }
-        func crumb(_ kind: String, _ n: Int, _ item: String) -> [String: Any] {
-            ["type": "subAgentActivity", "id": item, "kind": kind, "agentThreadId": id(n), "agentPath": "PRIVATE", "message": "PRIVATE"]
+        func line(_ fields: [String: Any]) throws -> ActivityTaskRowPresentation.SubagentLine {
+            ActivityTaskRowPresentation.subagentLine(try header(fields), options: .init(), at: start)
         }
-        try consume(["type": "snapshot", "revision": 0, "conversationState": ["turns": [["turnId": "turn", "status": "inProgress", "items": [crumb("started", 2, "a"), crumb("started", 3, "b")]]]]], at: 11)
-        XCTAssertEqual(Set(projection.collaborationThreadIDs), Set([id(2), id(3)]))
-        var child = SessionActivity(id: id(2), phaseAwareRate: true)
-        child.updateParent(id(1))
-        let formatter = ISO8601DateFormatter()
-        for (type, second, payload) in [
-            ("event_msg", 0.0, ["type": "task_started", "turn_id": "turn"]),
-            ("response_item", 10.0, ["type": "message", "role": "assistant"]),
-            ("token_usage_record", 10.0, ["thread_id": id(2), "turn_id": "turn", "response_id": "child", "usage": ["output_tokens": 300]])
-        ] as [(String, Double, [String: Any])] {
-            child.consume(try JSONSerialization.data(withJSONObject: ["type": type, "timestamp": formatter.string(from: start.addingTimeInterval(second)), "payload": payload]))
+        let named = try line(["agent_path": "/PRIVATE/fix_login_tests", "agent_role": "explorer", "agent_nickname": "Linnaeus"])
+        XCTAssertEqual(named.typeTag, "Fix login tests"); XCTAssertEqual(named.nameTag, "explorer")
+        XCTAssertEqual(named.row.title, "Fix login tests", "A row of its own is named for its task")
+        XCTAssertEqual(try line(["agent_path": "/root/lifecycle", "agent_role": "default"]).typeTag, "Lifecycle")
+        XCTAssertNil(try line(["agent_path": "/root/lifecycle", "agent_role": "default"]).nameTag, "The default role adds no tag")
+        for invalid in ["PRIVATE", "/parent/has space", String(repeating: "a", count: 65), "/parent/"] {
+            let fallback = try line(["agent_path": invalid, "agent_nickname": "Linnaeus", "agent_role": "worker"])
+            XCTAssertEqual(fallback.typeTag, "worker", "Without a task name the role is the tag"); XCTAssertNil(fallback.nameTag)
         }
-        XCTAssertFalse(child.hasLiveEvidence)
-        func group(_ second: Double) throws -> ActivityTaskGroup {
-            let combined = ActivitySourceMerger.merge(logged: [measured(1), child], streamed: state.activities)
-            return try XCTUnwrap(ActivityTaskGroup.make(combined).first)
-        }
-        XCTAssertEqual(try group(11).runningSubagentCount, 2)
-        XCTAssertEqual(try group(11).displayedRate(at: start.addingTimeInterval(11))?.value, 90)
-        try consume(["type": "patches", "baseRevision": 0, "revision": 1, "patches": [["op": "add", "path": ["turns", 0, "items", 2], "value": crumb("completed", 2, "c")]]], at: 12)
-        XCTAssertEqual(try group(12).runningSubagentCount, 1)
-        XCTAssertEqual(try group(12).displayedRate(at: start.addingTimeInterval(12))?.value, 60)
-        try consume(["type": "patches", "baseRevision": 1, "revision": 2, "patches": [["op": "add", "path": ["turns", 0, "items", 3], "value": crumb("interacted", 2, "d")]]], at: 13)
-        XCTAssertEqual(try group(13).runningSubagentCount, 2)
-        XCTAssertEqual(try group(13).displayedRate(at: start.addingTimeInterval(13))?.value, 90)
-        XCTAssertTrue(try group(13).rateIsEstimated(at: start.addingTimeInterval(13)))
-        try consume(["type": "patches", "baseRevision": 2, "revision": 3, "patches": [["op": "replace", "path": ["turns", 0, "items", 1, "kind"], "value": "completed"]]], at: 14)
-        XCTAssertEqual(try group(14).runningSubagentCount, 1)
-    }
-    func testReplayedDesktopCrumbsCannotReviveEndedChildrenAndClearWithTheParentTurn() throws {
-        // Desktop keeps a "started" crumb after the child ends. Pacer then
-        // reattaches (wake, relaunch or stream reconnect) during the parent turn.
-        var projection = DesktopWireProjection(threadID: id(1))
-        var state = RuntimeEventState(sourceID: nil, sourceName: nil)
-        state.consume(["kind": "status", "connected": true])
-        func consume(_ value: [String: Any], at second: Double) throws {
-            let view = try JSONFieldView.document(JSONSerialization.data(withJSONObject: value))
-            state.consume(["kind": "runtimeBatch", "events": try projection.consume(view, owner: "owner", at: start.addingTimeInterval(second))])
-        }
-        func crumb(_ kind: String, _ n: Int, _ item: String) -> [String: Any] {
-            ["type": "subAgentActivity", "id": item, "kind": kind, "agentThreadId": id(n)]
-        }
-        var ended = SessionActivity(id: id(2), phaseAwareRate: true)
-        ended.updateParent(id(1))
-        let formatter = ISO8601DateFormatter()
-        for (second, kind) in [(1.0, "task_started"), (20.0, "task_complete")] {
-            ended.consume(try JSONSerialization.data(withJSONObject: ["type": "event_msg",
-                "timestamp": formatter.string(from: start.addingTimeInterval(second)), "payload": ["type": kind, "turn_id": "child"]]))
-        }
-        func group() throws -> ActivityTaskGroup {
-            let combined = ActivitySourceMerger.merge(logged: [ended], streamed: state.activities)
-            return try XCTUnwrap(ActivityTaskGroup.make(combined).first { $0.primary.threadID == id(1) })
-        }
-        func parentStates() -> [String: SessionActivity.SubagentEvidence]? { state.activities.first { $0.threadID == id(1) }?.subagentStates }
-        try consume(["type": "snapshot", "revision": 0, "conversationState": ["turns": [["turnId": "turn", "status": "inProgress",
-            "turnStartedAtMs": start.timeIntervalSince1970 * 1000, "items": [crumb("started", 2, "a"), crumb("started", 3, "b")]]]]], at: 30)
-        XCTAssertEqual(parentStates()?[id(2)]?.observedAt, start, "Replayed running crumbs are dated no later than the turn start")
-        XCTAssertEqual(try group().runningSubagentCount, 1, "The replay cannot revive the logged ending; an unlogged child still runs")
-        XCTAssertEqual(try group().members.first { $0.threadID == id(2) }?.phase, .completed)
-        // A transition observed live after the ending is a genuine reactivation.
-        try consume(["type": "patches", "baseRevision": 0, "revision": 1, "patches": [["op": "replace", "path": ["turns", 0, "items", 0, "kind"], "value": "completed"]]], at: 31)
-        try consume(["type": "patches", "baseRevision": 1, "revision": 2, "patches": [["op": "add", "path": ["turns", 0, "items", 2], "value": crumb("interacted", 2, "c")]]], at: 32)
-        XCTAssertEqual(try group().runningSubagentCount, 2)
-        // The terminal patch alone ends the turn's crumbs; no later patch is required.
-        try consume(["type": "patches", "baseRevision": 2, "revision": 3, "patches": [["op": "replace", "path": ["turns", 0, "status"], "value": "completed"]]], at: 40)
-        XCTAssertEqual(state.activities.first { $0.threadID == id(1) }?.phase, .completed)
-        XCTAssertEqual(parentStates()?.isEmpty, true)
-        XCTAssertFalse(try group().isRunning, "A finished parent cannot keep its task row running through stale crumbs")
+        let absent = try line(["agent_role": NSNull(), "agent_nickname": "Linnaeus"])
+        XCTAssertNil(absent.typeTag); XCTAssertNil(absent.nameTag); XCTAssertEqual(absent.row.title, "project")
+        let orphan = try header(["parent_thread_id": "invalid", "agent_path": id(1)])
+        XCTAssertNil(orphan.parentThreadID); XCTAssertNil(orphan.subagentDisplay)
     }
 }

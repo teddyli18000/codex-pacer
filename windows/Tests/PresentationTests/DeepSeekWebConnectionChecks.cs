@@ -24,6 +24,15 @@ internal static class DeepSeekWebConnectionChecks
         var site = new DeepSeekWebSessionChecks.Site(); var ui = UiText.For(language == "zh-Hans");
         await using var engine = new EngineClient();
         var browser = new DeepSeekWebSession(ui, directory, site.Install, dark);
+        var trace = new List<string>(); var traceClock = Stopwatch.StartNew();
+        browser.Trace = value => { lock (trace) trace.Add(traceClock.ElapsedMilliseconds.ToString("D6", System.Globalization.CultureInfo.InvariantCulture) + " " + value); };
+        string? shown = null;
+        engine.Snapshot += value =>
+        {
+            var state = value.DeepseekConnection;
+            string now = $"refreshing={state?.Refreshing} status={state?.Status?.Tone} connected={state?.Reading.Connected} balance={value.Wallet?.Balance != null}";
+            if (now != shown) { shown = now; browser.Trace?.Invoke("engine: " + now); }
+        };
         var session = new Faults(browser);
         await using var connection = new DeepSeekConnectionCoordinator(engine, session, Application.Current.Dispatcher);
         var preferences = new DesktopPreferences { IslandAppearance = "classic", LastSettingsPane = "deepseek",
@@ -40,7 +49,17 @@ internal static class DeepSeekWebConnectionChecks
         {
             window.Show(); island.Show(); await engine.StartAsync(Path.Combine(AppContext.BaseDirectory, "Engine/PacerEngine.exe"), true, language, preferences.EngineConfiguration(), true);
             await connection.StartAsync();
-            await Until(() => engine.LatestSnapshot?.DeepseekConnection is { WebAvailable: true, Refreshing: false, Reading.Connected: false } &&
+            // A fresh profile's first browser start can outlast the engine's 30-second reply deadline on a slow
+            // runner. That reply takes the shared slow-reply path instead of sign-in, so read again with the browser warm.
+            await Until(() => engine.LatestSnapshot?.DeepseekConnection is { WebAvailable: true, Refreshing: false, Reading.Connected: false },
+                PresentationWait.Limit + TimeSpan.FromSeconds(EngineReplySeconds));
+            if (engine.LatestSnapshot!.Wallet?.Dial?.ConnectTitle == null)
+            {
+                Console.WriteLine("DeepSeek web fixture: the first read missed the engine's reply deadline; reading again");
+                await engine.SendAsync("retryDeepSeekBalance", new { balanceContext = engine.LatestSnapshot.DeepseekConnection!.Context });
+            }
+            await Until(() => engine.LatestSnapshot?.Wallet?.Dial?.ConnectTitle != null &&
+                engine.LatestSnapshot.DeepseekConnection is { WebAvailable: true, Refreshing: false, Reading.Connected: false } &&
                 Find<Button>(window, "settings.deepseek.sign_in").IsEnabled);
             island.Reveal(); await island.SynchronizeExpansionAsync(); await island.WaitForPresentationAsync(); await Pump();
             browserActions = false; island.ApplyPreferences(preferences with { DeepSeekPanelStyle = "simple" });
@@ -127,6 +146,9 @@ internal static class DeepSeekWebConnectionChecks
             Console.WriteLine("Web dial state: " + JsonSerializer.Serialize(new { engine.LatestSnapshot?.Wallet?.Balance, engine.LatestSnapshot?.Wallet?.Dial }));
             Console.WriteLine("Web host failure: " + connection.LastFailure);
             Console.WriteLine("WebView2 processes: " + PresentationWait.WebViewProcesses());
+            foreach (var open in Application.Current.Windows.OfType<DeepSeekLoginWindow>())
+                Console.WriteLine("Login window: visible=" + open.IsVisible + " views=" + string.Join(",", SelfAndDescendants(open).OfType<WebView2>().Select(view => view.CoreWebView2?.Source ?? "uninitialized")) + " siteReady=" + site.Ready);
+            lock (trace) foreach (string line in trace.TakeLast(120)) Console.WriteLine("  trace " + line);
             throw;
         }
         finally
@@ -229,8 +251,14 @@ internal static class DeepSeekWebConnectionChecks
     private static void Invoke(Button button) => ((IInvokeProvider)new ButtonAutomationPeer(button).GetPattern(PatternInterface.Invoke)).Invoke();
     private static void Invoke(MenuItem item) => ((IInvokeProvider)new MenuItemAutomationPeer(item).GetPattern(PatternInterface.Invoke)).Invoke();
     private static async Task Pump() { await Task.Delay(40); await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); }
-    private static async Task Until(Func<bool> condition)
-    { var start = Stopwatch.StartNew(); while (!condition() && start.Elapsed.TotalSeconds < PresentationWait.Limit.TotalSeconds) await Pump(); Check(condition(), "The web connection did not settle"); await Pump(); }
+    // Matches ProviderQuotaRefreshPolicy.replyTimeout, the engine's bound on one web read.
+    private const double EngineReplySeconds = 30;
+    private static async Task Until(Func<bool> condition, TimeSpan? limit = null)
+    {
+        var start = Stopwatch.StartNew(); var bound = limit ?? PresentationWait.Limit;
+        while (!condition() && start.Elapsed < bound) await Pump();
+        Check(condition(), "The web connection did not settle"); await Pump();
+    }
     private static void Check(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
     private sealed class Startup : IStartupRegistration { public StartupRegistrationState Read() => new(false, true); public bool Set(bool enabled) => true; }
     private sealed class Faults(IDeepSeekWebSession session) : IDeepSeekWebSession

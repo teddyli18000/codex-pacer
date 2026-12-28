@@ -7,32 +7,66 @@ struct ClaudeActivityReader {
         var identity: String?; var created: Date?; var hasRead = false
         var offset: UInt64 = 0; var fragment = Data(); var session: String; var parent: String?
         var sanitized: Bool; var historicalEnd: UInt64?; var liveAfter: Date?
+        var registered = false; var registrationEndedAt: Double?
         var context = ClaudeTranscriptContext(); var discardingOversize = false
     }
     private let files: any PlatformFileSystem
     private let clock: @Sendable () -> Date
     private var cursors: [URL: Cursor] = [:]
+    private var registrations = ClaudeTranscriptRegistrations()
     private var observationStarted: Date?
     private var observedFiles: Set<URL> = []
+    /// When each followed subagent's `.meta.json` was last read, for its label.
+    private var subagentMetaStamps: [URL: Date] = [:]
     static let initialReadBudget = 512 * 1024
     static let appendReadBudget = 128 * 1024
     static let maximumLiveBacklog = 8 * 1024 * 1024
     static let maximumDirectoryWatches = 99
     private var discoveryDirectories: [URL] = []
+    private var transcriptWatches: [URL] = []
+    private var rootPaths: [String: [URL]] = [:]
     private(set) var scans = 0
     private(set) var fileReads = 0
     private(set) var bytesRead = 0
     private(set) var transcriptDocumentParses = 0
     var attachedTranscriptCount: Int { cursors.values.filter { !$0.sanitized }.count }
-    func transcriptURL(for session: String) -> URL? {
-        let matches = cursors.filter { !$0.value.sanitized && $0.value.session == session }.map(\.key)
-        return matches.count == 1 ? matches.first : nil
+    func transcriptURL(for session: String, home: URL, excluding: Set<String> = []) -> URL? {
+        guard let id = ClaudeActivityRecord.identifier(session), !excluding.contains(id) else { return nil }
+        // Discovery has already indexed every eligible root, before any cap.
+        if let roots = rootPaths[id] {
+            let matches = roots.filter { files.metadata($0)?.isRegularFile == true }
+            if !matches.isEmpty { return matches.count == 1 ? matches.first : nil }
+        }
+        let projects = projectDirectories(home.appendingPathComponent("projects"))
+        func matching(in directory: URL, prefix: String) -> [URL] {
+            entries(directory).filter { file in
+                let name = file.deletingPathExtension().lastPathComponent
+                return file.pathExtension == "jsonl" && name.hasPrefix(prefix)
+                    && ClaudeActivityRecord.identifier(String(name.dropFirst(prefix.count))) == id
+                    && files.metadata(file)?.isRegularFile == true
+            }
+        }
+        let roots = projects.flatMap { matching(in: $0, prefix: "") }
+        if !roots.isEmpty { return roots.count == 1 ? roots.first : nil }
+        let agents = projects.flatMap { project in
+            entries(project).filter {
+                guard let parent = ClaudeActivityRecord.identifier($0.lastPathComponent) else { return false }
+                return !excluding.contains(parent) && directory($0)
+            }.flatMap { session in
+                let folder = session.appendingPathComponent("subagents")
+                return ([folder] + entries(folder.appendingPathComponent("workflows")).filter(directory))
+                    .flatMap { matching(in: $0, prefix: "agent-") }
+            }
+        }
+        return agents.count == 1 ? agents.first : nil
     }
     init(files: any PlatformFileSystem, clock: @escaping @Sendable () -> Date = { Date() }) {
         self.files = files; self.clock = clock
     }
     mutating func reset() {
-        cursors.removeAll(); discoveryDirectories.removeAll(); observationStarted = nil; observedFiles.removeAll()
+        subagentMetaStamps.removeAll(); rootPaths.removeAll()
+        registrations = ClaudeTranscriptRegistrations()
+        cursors.removeAll(); discoveryDirectories.removeAll(); transcriptWatches.removeAll(); observationStarted = nil; observedFiles.removeAll()
         scans = 0; fileReads = 0; bytesRead = 0; transcriptDocumentParses = 0
     }
     /// Removing a verified mirror is ownership correction, not a task ending.
@@ -45,7 +79,7 @@ struct ClaudeActivityReader {
         for url in removed { cursors.removeValue(forKey: url) }
         return removed
     }
-    mutating func read(home: URL, discover: Bool, excludingSessionIDs: Set<String> = [], now suppliedNow: Date? = nil) -> Result {
+    mutating func read(home: URL, discover: Bool, excludingSessionIDs: Set<String> = [], retaining active: Set<String> = [], now suppliedNow: Date? = nil) -> Result {
         let now = suppliedNow ?? clock()
         let manager = FileManager.default, root = home.appendingPathComponent("projects"), spool = home.appendingPathComponent("pacer")
         let initialObservation = observationStarted == nil
@@ -65,49 +99,114 @@ struct ClaudeActivityReader {
             let values = rows.compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             if !values.isEmpty, let frame = ClaudeActivityRecord.encode(["kind": "claudeBatch", "attaching": true, "records": values]) { records.append(frame) }
         }
-        var candidates: [(URL, Date, String, String?, Bool)] = []
+        var discoveredStamps: [URL: PlatformFileMetadata] = [:]
+        typealias Candidate = (url: URL, modified: Date, session: String, parent: String?, owned: Bool)
         if discover {
             var seenFiles: Set<URL> = []
+            var workflowRuns: [URL: [URL]] = [:]
+            func candidate(_ url: URL, session: String, parent: String? = nil, owned: Bool = false) -> Candidate? {
+                guard let stamp = discoveredStamps[url] ?? files.metadata(url), stamp.isRegularFile else { return nil }
+                discoveredStamps[url] = stamp
+                return (url, stamp.modified, session, parent, owned)
+            }
+            func agents(in folder: URL, parent: String) -> [Candidate] {
+                entries(folder).compactMap { file in
+                    let name = file.deletingPathExtension().lastPathComponent
+                    guard file.pathExtension == "jsonl", name.hasPrefix("agent-"),
+                          let session = ClaudeActivityRecord.identifier(String(name.dropFirst(6))) else { return nil }
+                    return candidate(file, session: session, parent: parent)
+                }
+            }
+            func priority(_ row: Candidate) -> Bool { row.owned || active.contains(row.session) }
             scans += 1
-            let projects = entries(root).filter { directory($0) }.sorted { modified($0) > modified($1) }.prefix(64)
-            for project in projects {
-                guard project.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/") else { continue }
-                // Known mirrors do not spend either the per-project discovery
-                // allowance or the final 32-file cursor/watch allowance.
-                let files = entries(project).filter {
-                    let raw = $0.deletingPathExtension().lastPathComponent
-                    let id = UUID(uuidString: raw)?.uuidString.lowercased() ?? raw
-                    if excludingSessionIDs.contains(id) { seenFiles.insert($0); return false }
-                    return true
-                }.prefix(256)
-                for file in files where file.pathExtension == "jsonl" {
-                    guard let session = ClaudeActivityRecord.identifier(file.deletingPathExtension().lastPathComponent),
-                          !excludingSessionIDs.contains(session) else { continue }
-                    candidates.append((file, modified(file), session, nil, false))
-                    seenFiles.insert(file)
-                    let agentFolder = project.appendingPathComponent(session + "/subagents")
-                    for agent in entries(agentFolder).prefix(64) where agent.pathExtension == "jsonl" {
-                        let raw = agent.deletingPathExtension().lastPathComponent
-                        guard raw.hasPrefix("agent-"), let id = ClaudeActivityRecord.identifier(String(raw.dropFirst(6))) else { continue }
-                        candidates.append((agent, modified(agent), id, session, false))
-                        seenFiles.insert(agent)
+            rootPaths.removeAll(keepingCapacity: true)
+            let projects = projectDirectories(root).map { project in
+                let transcripts = entries(project).compactMap { file -> Candidate? in
+                    guard file.pathExtension == "jsonl",
+                          let session = ClaudeActivityRecord.identifier(file.deletingPathExtension().lastPathComponent) else { return nil }
+                    if excludingSessionIDs.contains(session) { seenFiles.insert(file); return nil }
+                    guard let row = candidate(file, session: session) else { return nil }
+                    rootPaths[session, default: []].append(file)
+                    return row
+                }.sorted { $0.modified > $1.modified }
+                return (url: project, transcripts: transcripts)
+            }.sorted { ($0.transcripts.first?.modified ?? .distantPast) > ($1.transcripts.first?.modified ?? .distantPast) }
+            let projectLimit = 64
+            var candidates: [Candidate] = []
+            for (index, project) in projects.enumerated() {
+                let tracked = project.transcripts.filter(priority)
+                if index >= projectLimit && tracked.isEmpty { continue }
+                let roots = tracked + (index < projectLimit
+                    ? Array(project.transcripts.lazy.filter { !priority($0) }.prefix(max(0, 256 - tracked.count))) : [])
+                for transcript in roots {
+                    candidates.append(transcript)
+                    let session = transcript.session
+                    let agentFolder = project.url.appendingPathComponent(session + "/subagents")
+                    let runs = entries(agentFolder.appendingPathComponent("workflows")).filter(directory).map { run in
+                        let rows = agents(in: run, parent: session)
+                        return (url: run, agents: rows, newest: rows.map(\.modified).max())
                     }
+                    let recentRuns = runs.filter { $0.newest != nil }
+                        .sorted { ($0.newest ?? .distantPast) > ($1.newest ?? .distantPast) }.prefix(16)
+                    // An empty run can receive its first file without changing
+                    // the workflows directory, so reserve a directory watch.
+                    let emptyRun = runs.filter { $0.newest == nil }.map { ($0.url, modified($0.url)) }
+                        .max { $0.1 < $1.1 }?.0
+                    workflowRuns[agentFolder] = Array(([emptyRun].compactMap { $0 } + recentRuns.map(\.url)).prefix(16))
+                    let children = (agents(in: agentFolder, parent: session) + recentRuns.flatMap(\.agents))
+                        .sorted { $0.modified > $1.modified }.prefix(64)
+                    candidates.append(contentsOf: children)
+                }
+            }
+            // A followed subagent can outlive its discovery slot, including
+            // when its Workflow run falls out of the latest 16.
+            for (url, cursor) in cursors where active.contains(cursor.session) {
+                if let row = candidate(url, session: cursor.session, parent: cursor.parent, owned: cursor.sanitized) {
+                    candidates.append(row)
                 }
             }
             let events = spool.appendingPathComponent("events.jsonl")
-            if manager.fileExists(atPath: events.path) {
-                candidates.append((events, modified(events), "hooks", nil, true)); seenFiles.insert(events)
-            }
-            let selected = Array(candidates.sorted { $0.1 > $1.1 }.prefix(32))
-            let desired = Set(selected.map { $0.0 })
-            // Running cursors remain bounded alongside recently discovered
-            // files. Replacing a file cannot replay an inherited old turn.
+            if let hooks = candidate(events, session: "hooks", owned: true) { candidates.append(hooks) }
+            var unique: Set<URL> = []
+            let recent = candidates.sorted { $0.modified > $1.modified }.filter { unique.insert($0.url).inserted }
+            seenFiles.formUnion(unique)
+            let pinned = recent.filter(priority)
+            let selected = pinned + recent.lazy.filter { !priority($0) }.prefix(max(0, 32 - pinned.count))
+            transcriptWatches = selected.filter(\.owned).map(\.url) + selected.filter { !$0.owned }.map(\.url)
+            let desired = Set(transcriptWatches)
             for url in Array(cursors.keys) where !desired.contains(url) {
                 if let cursor = cursors[url], let row = unavailable(cursor) { records.append(row) }; cursors.removeValue(forKey: url)
             }
             for (url, _, session, parent, sanitized) in selected where cursors[url] == nil {
                 let boundary = !initialObservation && !observedFiles.contains(url) ? observationStarted : nil
                 cursors[url] = Cursor(session: session, parent: parent, sanitized: sanitized, historicalEnd: nil, liveAfter: boundary)
+            }
+            // Claude Code describes each subagent beside its transcript: its type
+            // and the short description its launch gave. That names its line.
+            subagentMetaStamps = subagentMetaStamps.filter { desired.contains($0.key) }
+            for (url, _, session, parent, _) in selected {
+                guard let parent else { continue }
+                let meta = url.deletingPathExtension().appendingPathExtension("meta.json"), stamp = modified(meta)
+                guard stamp != .distantPast, subagentMetaStamps[url] != stamp else { continue }
+                subagentMetaStamps[url] = stamp
+                guard let size = (try? meta.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= 16_384,
+                      let data = try? Data(contentsOf: meta), let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                let display = SubagentDisplay(claudeType: fields["agentType"] as? String, description: fields["description"] as? String)
+                var row: [String: Any] = ["kind": "metadata", "origin": "transcript", "sessionId": session, "parentId": parent,
+                                          "at": stamp.timeIntervalSince1970, "subagentMeta": true]
+                row["agentType"] = display.typeTag
+                row["description"] = display.title
+                if let bytes = ClaudeActivityRecord.encode(row) { records.append(bytes) }
+            }
+            if let registered = registrations.sessions(home: home, files: files) {
+                for (url, cursor) in cursors where !cursor.sanitized && cursor.parent == nil {
+                    let present = registered.contains(cursor.session)
+                    guard present != cursor.registered else { continue }
+                    cursors[url]?.registered = present
+                    cursors[url]?.registrationEndedAt = present ? nil : now.timeIntervalSince1970
+                    if let row = ClaudeActivityRecord.encode(["kind": present ? "registrationStarted" : "registrationEnded",
+                            "origin": "reader", "sessionId": cursor.session, "at": now.timeIntervalSince1970]) { records.append(row) }
+                }
             }
             for url in seenFiles {
                 if observedFiles.count >= 4096 {
@@ -119,14 +218,25 @@ struct ClaudeActivityReader {
             // Vnode directory watches are not recursive. Retain each selected
             // root's project and nearest existing session/subagent parent so
             // later creation at either level triggers the same discovery path.
-            var directories = [home, root, spool].map(nearestExistingDirectory)
+            var directories = [home, root, spool, home.appendingPathComponent("sessions")].map(nearestExistingDirectory)
+            var runsToWatch: [URL] = []
             for (file, _, session, parent, sanitized) in selected where !sanitized {
-                let project = parent == nil ? file.deletingLastPathComponent() :
-                    file.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                var project = file.deletingLastPathComponent()
+                if let parent {
+                    // `<session>/subagents/agent-*.jsonl`, or one Workflow run deeper.
+                    while project.lastPathComponent != parent, project.pathComponents.count > 2 { project = project.deletingLastPathComponent() }
+                    project = project.deletingLastPathComponent()
+                    if file.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "workflows" {
+                        directories.append(nearestExistingDirectory(file.deletingLastPathComponent()))
+                    }
+                }
                 let sessionDirectory = project.appendingPathComponent(parent ?? session)
-                directories += [project, sessionDirectory, sessionDirectory.appendingPathComponent("subagents")].map(nearestExistingDirectory)
+                let agents = sessionDirectory.appendingPathComponent("subagents")
+                directories += [project, sessionDirectory, agents, agents.appendingPathComponent("workflows")].map(nearestExistingDirectory)
+                runsToWatch += workflowRuns[agents] ?? []
             }
-            directories += projects.prefix(2).map(nearestExistingDirectory)
+            directories += projects.prefix(2).map { nearestExistingDirectory($0.url) }
+            directories += runsToWatch
             var seen: Set<URL> = []
             discoveryDirectories = Array(directories.filter { seen.insert($0).inserted }.prefix(Self.maximumDirectoryWatches))
         }
@@ -137,7 +247,7 @@ struct ClaudeActivityReader {
         // reopen a turn whose ending was read first and dropped.
         for url in cursors.keys.sorted(by: { (cursors[$0]?.sanitized == true ? 0 : 1, $0.path) < (cursors[$1]?.sanitized == true ? 0 : 1, $1.path) }) {
             if ownedBacklog, cursors[url]?.sanitized == false { caughtUp = false; continue }
-            guard var cursor = cursors[url], let metadata = files.metadata(url), metadata.isRegularFile,
+            guard var cursor = cursors[url], let metadata = discoveredStamps[url] ?? files.metadata(url), metadata.isRegularFile,
                   manager.isReadableFile(atPath: url.path) else {
                 if let cursor = cursors[url], let row = unavailable(cursor) { records.append(row) }; cursors.removeValue(forKey: url); continue
             }
@@ -206,16 +316,24 @@ struct ClaudeActivityReader {
                         transcriptDocumentParses += 1
                         if let parsed = ClaudeTranscriptFields(Data(line)) {
                             if historical, let boundary = cursor.liveAfter,
-                               let stamp = parsed.values["timestamp"]?.string(limit: 80), let at = ClaudeActivityRecord.date(stamp),
+                               let at = parsed.timestamp,
                                at.timeIntervalSince1970 >= boundary.timeIntervalSince1970 - 0.001 { historical = false }
                             let prompt = cursor.context.promptID(for: parsed, sessionID: cursor.session, parentID: cursor.parent)
+                            cursor.context.noteStopHookError(parsed)
+                            if cursor.parent == nil { cursor.context.noteTimestamp(parsed, session: cursor.session, now: now) }
+                            let failuresOnly = cursor.context.stopHookFailuresOnly(parsed)
                             if prompt == nil, cursor.context.awaitedParent != nil {
                                 let owned = ClaudeActivityRecord.transcript(parsed, sessionID: cursor.session, parentID: cursor.parent,
-                                    promptID: ClaudeTranscriptContext.pendingOwner)
+                                    promptID: ClaudeTranscriptContext.pendingOwner, stopHookFailuresOnly: failuresOnly)
                                 sanitized = ClaudeTranscriptContext.unowned(owned)
                                 cursor.context.deferLast(owned, historical: historical)
                             } else {
-                                sanitized = ClaudeActivityRecord.transcript(parsed, sessionID: cursor.session, parentID: cursor.parent, promptID: prompt)
+                                sanitized = ClaudeActivityRecord.transcript(parsed, sessionID: cursor.session, parentID: cursor.parent, promptID: prompt,
+                                    stopHookFailuresOnly: failuresOnly)
+                                    + ClaudeActivityRecord.costCheckpoint(parsed, sessionID: cursor.session, parentID: cursor.parent,
+                                        latestTimestamp: cursor.context.latestTimestamp, fileEndedAt: fragmentStart == size ? metadata.modified : nil,
+                                        registered: cursor.registered,
+                                        registrationEndedAt: cursor.registrationEndedAt)
                             }
                         } else { sanitized = [] }
                     }
@@ -235,7 +353,7 @@ struct ClaudeActivityReader {
                 cursors[url] = cursor
             } catch { if let row = unavailable(cursor) { records.append(row) }; cursors.removeValue(forKey: url) }
         }
-        return Result(records: records, watchURLs: Array(cursors.keys) + discoveryDirectories,
+        return Result(records: records, watchURLs: transcriptWatches.filter { cursors[$0] != nil } + discoveryDirectories,
             available: manager.isReadableFile(atPath: home.path), caughtUp: caughtUp)
     }
     private static func isNewEvent(_ rows: [Data], after boundary: Date?) -> Bool {
@@ -244,8 +362,12 @@ struct ClaudeActivityReader {
               let at = fields["at"] as? Double, at.isFinite else { return false }
         return at >= boundary.timeIntervalSince1970 - 0.001
     }
+    private func projectDirectories(_ root: URL) -> [URL] {
+        let resolved = files.resolvedDirectory(root).path + "/"
+        return entries(root).filter { directory($0) && files.resolvedDirectory($0).path.hasPrefix(resolved) }
+    }
     private func entries(_ url: URL) -> [URL] {
-        (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        (try? files.entries(in: url)) ?? []
     }
     private func directory(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
     private func nearestExistingDirectory(_ url: URL) -> URL {

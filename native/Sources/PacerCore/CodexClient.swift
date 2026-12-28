@@ -49,6 +49,8 @@ public enum CodexClientError: Error, LocalizedError {
                 recovery = L10n.text("cli.unsupported_method")
             } else if reason.lowercased().contains("unauthorized") || reason.contains("401") {
                 recovery = L10n.text("cli.expired_auth")
+            } else if isNetworkFailure {
+                recovery = L10n.text("cli.network_recovery")
             } else {
                 recovery = L10n.text("cli.retry_recovery")
             }
@@ -56,11 +58,28 @@ public enum CodexClientError: Error, LocalizedError {
                 reason.isEmpty ? L10n.text("cli.no_detail") : reason, recovery)
         }
     }
+
+    var isQuotaNetworkFailure: Bool {
+        guard case .server(let method, _, _) = self, method == "account/read" || method == "account/rateLimits/read" else { return false }
+        return isNetworkFailure
+    }
 }
 
-/// A dedicated app-server connection. It never starts or resumes a turn.
-/// Only local progress setup uses the versioned config write below.
+/// A dedicated app-server connection. It never starts or resumes a turn:
+/// `request` refuses every method outside `allowedMethods`. Only local progress
+/// setup uses the versioned config write, and only Pacer's own local plugins
+/// are installed or removed.
 public actor CodexClient {
+    /// Per-request timeout for hooks, progress, and Dot setup. The first request can include a cold start or a Codex network call.
+    public static let setupReplyTimeout: TimeInterval = 30
+
+    /// Read-only account, thread and hook queries, plus the plugin and config
+    /// changes Pacer's own setup makes. Nothing here starts, resumes or steers a turn.
+    static let allowedMethods: Set<String> = [
+        "initialize", "getAuthStatus", "account/read", "account/rateLimits/read", "config/read", "config/batchWrite",
+        "marketplace/add", "marketplace/remove", "plugin/install", "plugin/uninstall", "plugin/installed",
+        "hooks/list", "thread/list", "thread/read", "thread/goal/get"
+    ]
     private var process: (any ChildProcessConnection)?
     private var closingProcesses: [any ChildProcessConnection] = []
     private var closingReaders: [ShutdownSignal] = []
@@ -192,7 +211,12 @@ public actor CodexClient {
             snapshot.accountScope = verifiedAccountScope
             return snapshot
         } catch {
-            if case CodexClientError.timeout = error {
+            let networkFailure = (error as? CodexClientError)?.isQuotaNetworkFailure == true
+            let canKeepAccount = switch error {
+            case CodexClientError.timeout: true
+            default: networkFailure
+            }
+            if canKeepAccount {
                 // The auth file can change after account/read verified the account.
                 let currentFingerprint = Self.authenticationFingerprint(home: home, files: files)
                 if currentFingerprint != authFingerprint {
@@ -202,14 +226,16 @@ public actor CodexClient {
                     verifiedAccountScope = lastVerified.scope
                 }
             }
-            disconnect()
+            if !networkFailure || verifiedAccountScope == nil { disconnect() }
             throw error
         }
     }
     private func prepareReadConnection() async throws {
         guard !shutdownRequested.isFinished, !Task.isCancelled else { throw CodexClientError.disconnected }
         let fingerprint = Self.authenticationFingerprint(home: home, files: files)
-        if fingerprint != authFingerprint { disconnect(); authFingerprint = fingerprint }
+        if fingerprint != authFingerprint {
+            disconnect(); authFingerprint = fingerprint; lastVerified = nil
+        }
         if !ready {
             try start()
             _ = try await request("initialize", params: ["clientInfo": ["name": "codex-pacer-island", "version": clientVersion], "capabilities": ["experimentalApi": true]])
@@ -252,6 +278,82 @@ public actor CodexClient {
     package func setDurableProgressPlugin(market: String, plugin: String, source: URL,
                                           enabled: Bool, cachedManifestMatches: Bool, checkOnly: Bool = false,
                                           pathsMatch: ((String, URL) -> Bool)? = nil) async throws -> Bool {
+        try await setLocalPlugin(market: market, plugin: plugin, source: source, enabled: enabled,
+                                 cachedManifestMatches: cachedManifestMatches, checkOnly: checkOnly, pathsMatch: pathsMatch)
+    }
+
+    /// Inspect this exact executable's protocol offline. hooks/list in a user's
+    /// home only reports installed events, so seven rows cannot establish capability.
+    func probeHookCapability() async -> Bool? {
+        await supportsCompactionHooks(missingSchema: nil)
+    }
+
+    private func supportsCompactionHooks(missingSchema: Bool?) async -> Bool? {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("pacer-hook-schema-" + UUID().uuidString)
+        let schema = scratch.appendingPathComponent("schema")
+        do {
+            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            var environment = executables.launchEnvironment(for: executable, inherited: inheritedEnvironment,
+                userHome: FileManager.default.homeDirectoryForCurrentUser)
+            environment["CODEX_HOME"] = scratch.path
+            try Task.checkCancellation()
+            let child = try processes.launch(.init(executable: executable,
+                arguments: ["app-server", "generate-json-schema", "--out", schema.path], environment: environment),
+                output: { _ in }, ended: {})
+            ownedChildren.add(child)
+            defer { child.close() }
+            let exited = await withTaskCancellationHandler {
+                await child.exited.wait(until: DispatchTime.now() + requestTimeout)
+            } onCancel: { child.close() }
+            guard exited, child.terminationStatus == 0, !Task.isCancelled else {
+                child.terminateImmediately()
+                _ = await child.waitForExit()
+                return nil
+            }
+            let response = schema.appendingPathComponent("v2/HooksListResponse.json")
+            guard files.metadata(response) != nil else { return missingSchema }
+            return try Self.compactionSupport(in: files.read(response, offset: 0, maximumBytes: 256 * 1024))
+        } catch { return nil }
+    }
+
+    static func compactionSupport(in schema: Data) throws -> Bool {
+        let definitions = try JSONFieldView.document(schema).fields(["definitions"])["definitions"]
+        let event = try definitions?.fields(["HookEventName"])["HookEventName"]
+        guard let names = try event?.fields(["enum"])["enum"], names.isArray else { throw CodexClientError.invalidResponse }
+        let values = try names.elements(maximumCount: 256).map { element in
+            guard let name = element.string(), !name.isEmpty else { throw CodexClientError.invalidResponse }
+            return name
+        }
+        let known = CodexHookSet.full.events.map { $0.rawValue.prefix(1).lowercased() + $0.rawValue.dropFirst() }
+        guard !Set(values).isDisjoint(with: known) else { throw CodexClientError.invalidResponse }
+        return values.contains("preCompact") && values.contains("postCompact")
+    }
+
+    public func hookReport(paths: CodexHookPathRule) async throws -> CodexHookReport {
+        try Self.decodeHookReport(await hookRequest(.hooksList(home)), home: home, paths: paths)
+    }
+
+    func hookRequest(_ operation: CodexHookRequest) async throws -> Data {
+        try await prepareReadConnection()
+        try Task.checkCancellation()
+        let params: [String: Any]
+        switch operation {
+        case .configRead: params = ["includeLayers": true]
+        case .marketplaceAdd(let root): params = ["source": root.path]
+        case .pluginInstall(let manifest): params = ["pluginName": CodexHookPlugin.plugin, "marketplacePath": manifest.path]
+        case .pluginUninstall: params = ["pluginId": CodexHookPlugin.id]
+        case .marketplaceRemove: params = ["marketplaceName": CodexHookPlugin.market]
+        case .hooksList(let cwd): params = ["cwds": [cwd.path]]
+        }
+        return try await request(operation.stage.method.rawValue, params: params)
+    }
+
+    /// Install, refresh or remove one of Pacer's local plugins. The marketplace
+    /// must point at `source`; any other configuration of the same names is refused.
+    package func setLocalPlugin(market: String, plugin: String, source: URL,
+                                enabled: Bool, cachedManifestMatches: Bool, checkOnly: Bool = false,
+                                pathsMatch: ((String, URL) -> Bool)? = nil) async throws -> Bool {
         try await prepareReadConnection()
         let id = plugin + "@" + market
         let manifest = source.appendingPathComponent(".agents/plugins/marketplace.json")
@@ -300,11 +402,11 @@ public actor CodexClient {
                   matches(reply["installedRoot"]?.string(limit: 4096), source) else { throw CodexClientError.invalidResponse }
         }
         if configured {
-            if cachedManifestMatches, try await durablePluginIsEnabled(id: id, market: market, manifest: manifest, pathsMatch: matches) { return false }
+            if cachedManifestMatches, try await pluginIsEnabled(id: id, market: market, manifest: manifest, pathsMatch: matches) { return false }
             _ = try await request("plugin/uninstall", params: ["pluginId": id])
         }
         _ = try await request("plugin/install", params: ["pluginName": plugin, "marketplacePath": manifest.path])
-        guard try await durablePluginIsEnabled(id: id, market: market, manifest: manifest, pathsMatch: matches) else { throw CodexClientError.invalidResponse }
+        guard try await pluginIsEnabled(id: id, market: market, manifest: manifest, pathsMatch: matches) else { throw CodexClientError.invalidResponse }
         return true
     }
 
@@ -314,7 +416,7 @@ public actor CodexClient {
             expected.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    private func durablePluginIsEnabled(id: String, market: String, manifest: URL, pathsMatch: (String?, URL) -> Bool) async throws -> Bool {
+    private func pluginIsEnabled(id: String, market: String, manifest: URL, pathsMatch: (String?, URL) -> Bool) async throws -> Bool {
         let bytes = try await request("plugin/installed", params: [:])
         let fields = try JSONFieldView.document(bytes).fields(["marketplaces"])
         guard let values = fields["marketplaces"], values.isArray else { throw CodexClientError.invalidResponse }
@@ -329,21 +431,21 @@ public actor CodexClient {
         }
         return false
     }
-    /// Short-lived authorization for the paired-device metadata GET only.
-    /// No authentication material is cached by the catalog or exposed to UI.
-    func remoteControlCatalogAuthorization() async throws -> RemoteControlCatalogAuthorization {
+    /// Short-lived authorization for the Dot catalog handshake only.
+    /// No authentication material is cached or exposed to UI.
+    private func accountAuthorization() async throws -> CodexAccountAuthorization {
         do {
             try await prepareReadConnection()
             let account = try await request("account/read", params: ["refreshToken": false])
             let auth = try await request("getAuthStatus", params: ["includeToken": true, "refreshToken": false])
-            return try RemoteControlCatalogAuthorization(account: account, auth: auth)
+            return try CodexAccountAuthorization(account: account, auth: auth)
         } catch { disconnect(); throw error }
     }
 
     /// Reuse the Desktop profile's current login for the first-party Durable
     /// catalog. The bearer travels only in the TLS WebSocket handshake.
     package func durableCatalogCredentials() async throws -> (request: URLRequest, scope: String) {
-        let auth = try await remoteControlCatalogAuthorization()
+        let auth = try await accountAuthorization()
         guard auth.backendOrigin.host == "chatgpt.com", !auth.isFedRAMP else { throw CodexClientError.invalidResponse }
         var request = URLRequest(url: URL(string: "wss://codex-cloud-backend.chatgpt.com/")!, timeoutInterval: 8)
         request.setValue("codex-app-server, codex-client.desktop, openai-bearer." + auth.token,
@@ -430,6 +532,7 @@ public actor CodexClient {
     }
 
     private func request(_ method: String, params: [String: Any]?) async throws -> Data {
+        guard Self.allowedMethods.contains(method) else { throw CodexClientError.invalidResponse }
         let id = nextID
         nextID += 1
         return try await withCheckedThrowingContinuation { continuation in

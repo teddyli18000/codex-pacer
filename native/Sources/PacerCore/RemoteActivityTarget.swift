@@ -1,15 +1,73 @@
 import Foundation
+import CryptoKit
+
+/// The saved order is newest first so a new opt-out always takes effect at the limit.
+public struct SSHHostMonitoring: Decodable, Equatable, Sendable {
+    public static let defaultsKey = "sshHostsOff"
+    public static let maximumOff = 64
+    public static let sourceLimit = 8
+    public private(set) var offIDs: [String]
+
+    public init(offIDs: [String] = []) {
+        var seen = Set<String>()
+        self.offIDs = []
+        for id in offIDs where ConnectionSource.isValidSSHSourceID(id, prefix: ConnectionSource.sshPrefix) || ConnectionSource.isManagedSSHSourceID(id) {
+            if seen.insert(id).inserted { self.offIDs.append(id) }
+            if self.offIDs.count == Self.maximumOff { break }
+        }
+    }
+
+    /// The engine receives the same string array as the desktop preferences file.
+    public init(from decoder: Decoder) throws {
+        var ids: [String] = []
+        if var values = try? decoder.unkeyedContainer() {
+            while !values.isAtEnd {
+                let value = try values.superDecoder()
+                if let id = try? value.singleValueContainer().decode(String.self) { ids.append(id) }
+            }
+        }
+        self.init(offIDs: ids)
+    }
+
+    public init(defaults: UserDefaults) {
+        self.init(offIDs: defaults.array(forKey: Self.defaultsKey)?.compactMap { $0 as? String } ?? [])
+    }
+
+    public func setting(_ id: String, monitored: Bool) -> Self {
+        var ids = offIDs.filter { $0 != id }
+        if !monitored { ids.insert(id, at: 0) }
+        return Self(offIDs: ids)
+    }
+
+    public func monitored(_ discovered: [RemoteActivityTarget]) -> [RemoteActivityTarget] {
+        monitored(discovered, id: \.id)
+    }
+
+    func monitored<T>(_ discovered: [T], id: KeyPath<T, String>) -> [T] {
+        let off = Set(offIDs)
+        return Array(discovered.lazy.filter { !off.contains($0[keyPath: id]) }.prefix(Self.sourceLimit))
+    }
+}
 
 public struct RemoteActivityTarget: Equatable, Sendable {
     public let id: String
     public let name: String
     public let alias: String
     public let home: String
-    /// Claude may store a destination directly instead of an SSH config alias.
+    /// Desktop can store a destination directly instead of an SSH config alias.
     /// `alias` remains the stable, bounded source key used by existing state.
     public var sshDestination: String? = nil
     public var sshPort: Int? = nil
     public var sshIdentityFile: String? = nil
+    /// Other Desktop entries that reach the same account on the same machine.
+    /// One helper reads that machine for all of them.
+    public var sameMachineIDs: [String] = []
+    /// For reporter setup on a Claude-only SSH route, home is the Claude root
+    /// whose installation record names the Codex home verified at setup.
+    public var usesDelegationCodexHome = false
+    /// On a shared route without a Desktop home hint, the runner may use a
+    /// different CODEX_HOME. Reconcile both homes in the same reporter setup.
+    public var additionalDelegationReporter: Bool?
 
     public init(id: String, name: String, alias: String, home: String,
                 sshDestination: String? = nil, sshPort: Int? = nil, sshIdentityFile: String? = nil) {
@@ -45,8 +103,13 @@ public struct RemoteActivityTarget: Equatable, Sendable {
         await discovery.configured(codexHome: codexHome, claudeHome: claudeHome, userHome: userHome)
     }
     /// Initial Codex routes are available without suspended SSH route reads.
+    /// Claude follows every Codex host the same way, keeping its Desktop ID
+    /// so both modules share one host row, and its saved route.
     public static func claudeCodexTargets(home: URL) -> [RemoteActivityTarget] {
-        configured(home: home).map { .init(id: $0.id, name: $0.name, alias: $0.alias, home: "~/.claude") }
+        configured(home: home).map {
+            .init(id: $0.id, name: $0.name, alias: $0.alias, home: "~/.claude",
+                  sshDestination: $0.sshDestination, sshPort: $0.sshPort, sshIdentityFile: $0.sshIdentityFile)
+        }
     }
     /// Codex's global state can exceed a megabyte; reparse it only when it changes.
     static func readConfiguration(home: URL) -> [RemoteActivityTarget]? { CodexGlobalStateSummary.read(home: home).sshTargets }
@@ -86,16 +149,53 @@ public struct RemoteActivityTarget: Equatable, Sendable {
                 try value.forEachField(maximumCount: 4096) { route, _ in routes.append(route) }
             }
         } catch { routes = [] }
-        var targets: [RemoteActivityTarget] = []
-        for row in rows where targets.count < 8 {
-            guard let c = try? row.fields(["source", "hostId", "alias", "displayName"]),
-                  c["source"]?.string() == "discovered", let id = c["hostId"]?.string(limit: 4096),
-                  id.hasPrefix("remote-ssh-discovered:"), flags[id] == true,
-                  let alias = c["alias"]?.string(),
-                  alias.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,128}$"#, options: .regularExpression) != nil else { continue }
-            let path = routes.first { $0.hasPrefix(id + ":/") }.map { String($0.dropFirst(id.count + 1)) } ?? "~/.codex"
-            targets.append(RemoteActivityTarget(id: id, name: c["displayName"]?.string(limit: 4096) ?? alias, alias: alias, home: path))
+        let maximumTargets = SSHHostMonitoring.maximumOff + SSHHostMonitoring.sourceLimit
+        var discovered: [RemoteActivityTarget] = [], managed: [RemoteActivityTarget] = []
+        var seen = Set<String>()
+        for row in rows {
+            if discovered.count == maximumTargets { break }
+            guard let c = try? row.fields(["source", "hostId", "alias", "displayName", "hostname", "sshPort", "identity"]),
+                  let id = c["hostId"]?.string(limit: 4096), flags[id] == true, !seen.contains(id) else { continue }
+            var path: String {
+                routes.first { $0.hasPrefix(id + ":/") }.map { String($0.dropFirst(id.count + 1)) } ?? "~/.codex"
+            }
+            switch c["source"]?.string() {
+            case "discovered":
+                guard ConnectionSource.isValidSSHSourceID(id, prefix: ConnectionSource.sshPrefix), let alias = c["alias"]?.string(),
+                      alias.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,128}\z"#, options: .regularExpression) != nil else { continue }
+                discovered.append(.init(id: id, name: c["displayName"]?.string(limit: 4096) ?? alias, alias: alias, home: path))
+            case "codex-managed":
+                guard managed.count < maximumTargets, ConnectionSource.isManagedSSHSourceID(id),
+                      let target = managedTarget(c, id: id, home: path) else { continue }
+                managed.append(target)
+            default:
+                continue
+            }
+            seen.insert(id)
         }
-        return targets
+        // Keep existing SSH aliases eligible for Codex and Claude within the shared cap.
+        return discovered + managed.prefix(maximumTargets - discovered.count)
+    }
+
+    private static func managedTarget(_ fields: [String: JSONFieldView], id: String, home: String) -> RemoteActivityTarget? {
+        guard let host = fields["hostname"]?.string(limit: 513), !host.isEmpty, host.utf8.count <= 512 else { return nil }
+        let port: Int?
+        if let value = fields["sshPort"], !value.isNull {
+            guard let number = value.integer(), (1...65535).contains(number) else { return nil }
+            port = number
+        } else { port = nil }
+        let identity: String?
+        if let value = fields["identity"], !value.isNull {
+            guard let path = value.string(limit: 4097), !path.isEmpty, path.utf8.count <= 4096 else { return nil }
+            identity = path
+        } else { identity = nil }
+        let name = fields["displayName"]?.string()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = name.flatMap { value in
+            !value.isEmpty && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) ? value : nil
+        }
+        // The app uses the original ID for thread links. The helper needs a bounded key.
+        let alias = "codex-" + SHA256.hash(data: Data(id.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        return .init(id: id, name: ConnectionSource.sshName(id, displayName: displayName), alias: alias, home: home,
+                     sshDestination: host, sshPort: port, sshIdentityFile: identity)
     }
 }

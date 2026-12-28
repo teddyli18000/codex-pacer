@@ -106,12 +106,97 @@ final class WindowsDurableTests: XCTestCase {
         XCTAssertEqual(mailbox.read(at: Date())[thread + ":" + turn]?.callID, "lower")
     }
 
+    func testPackagedDurableReporterSurvivesOversizedRequests() async throws {
+        let root = try fixtureDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let reporter = try prepareReporter(root: root)
+        let flag = root.appendingPathComponent("pacer/codex-progress/native/enabled")
+        try FileManager.default.createDirectory(at: flag.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("on\n".utf8).write(to: flag)
+
+        let fields = #""name":"report_progress","arguments":{"percent":41}"#
+        let meta = #""_meta":{"id":8,"padding":"\#(String(repeating: "x", count: 1024 * 1024))"}"#
+        let requests = [
+            #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{\#(fields)}}"#,
+            #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{\#(fields),\#(meta)}}"#,
+            #"{"method":"tools/call","params":{\#(fields),\#(meta)},"jsonrpc":"2.0","id":3}"#,
+            #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{\#(fields)}}"#
+        ]
+        let process = Process(), input = Pipe(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: reporter.executable)
+        process.arguments = reporter.arguments + ["--durable"]
+        process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        let reader = Task.detached { output.fileHandleForReading.readDataToEndOfFile() }
+        DispatchQueue.global().async {
+            defer { try? input.fileHandleForWriting.close() }
+            do {
+                for line in requests { try input.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8)) }
+            } catch { XCTFail("Could not send the progress requests") }
+        }
+        guard try await TestWait.until({ !process.isRunning }) else { return XCTFail("The reporter did not exit") }
+        XCTAssertEqual(process.terminationStatus, 0)
+        let data = await reader.value
+        let replies = try data.split(separator: 10).map { line in
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line)) as? [String: Any])
+        }
+        guard replies.count == 3 else { return XCTFail("Expected three replies, got \(replies.count)") }
+        XCTAssertEqual(replies.map { $0["id"] as? Int }, [1, 2, 4])
+        for index in [0, 2] {
+            let result = try XCTUnwrap(replies[index]["result"] as? [String: Any])
+            XCTAssertEqual(result["isError"] as? Bool, false)
+            XCTAssertEqual((result["content"] as? [[String: String]])?.first?["text"], CodexProgressEvidence.acknowledgment)
+        }
+        let error = try XCTUnwrap(replies[1]["error"] as? [String: Any])
+        XCTAssertEqual(error["code"] as? Int, -32600)
+        XCTAssertEqual(error["message"] as? String, "Request too large")
+    }
+
+    /// Only the exec-server child of a packaged Desktop counts; its command line is read last.
+    func testExecutorIsTheExecServerChildOfAPackagedDesktop() {
+        let package = URL(fileURLWithPath: "C:/Program Files/WindowsApps/OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0")
+        let cli = package.appendingPathComponent("app/resources/codex.exe")
+        let managed = URL(fileURLWithPath: "C:/Users/Synthetic/AppData/Local/OpenAI/Codex/bin")
+        typealias Image = WindowsDurableExecutor.ProcessImage
+        func image(_ pid: UInt32, _ started: UInt64, _ path: URL, parent: UInt32 = 0) -> Image {
+            .init(identity: .init(pid: pid, started: started), parent: parent, executable: path)
+        }
+        let desktop = image(100, 10, package.appendingPathComponent("app/Codex.exe"))
+        var images: [UInt32: Image] = [100: desktop, 200: image(200, 20, cli, parent: 100),
+            300: image(300, 30, managed.appendingPathComponent("0123456789abcdef/codex.exe"), parent: 100),
+            400: image(400, 40, URL(fileURLWithPath: "C:/tools/codex.exe"), parent: 100),
+            500: image(500, 50, URL(fileURLWithPath: "C:/tools/Other.exe")), 600: image(600, 60, cli, parent: 500)]
+        var packaged: Set<UInt32> = [100], read: [UInt32] = [], environments: [UInt32: String] = [200: "env-a"]
+        func select(_ candidates: [(pid: UInt32, parent: UInt32)]) -> WindowsDurableExecutor? {
+            read = []
+            return WindowsDurableExecutor.select(candidates: candidates, packages: [package], managedBin: managed,
+                process: { pid, parent in images[pid].map { .init(identity: $0.identity, parent: parent, executable: $0.executable) } },
+                packaged: { packaged.contains($0.pid) },
+                environment: { read.append($0.pid); return environments[$0.pid] }, cli: { _ in cli })
+        }
+        let found = select([(200, 100), (400, 100), (600, 500)])
+        XCTAssertEqual(found?.identity.pid, 200); XCTAssertEqual(found?.desktop, desktop.identity)
+        XCTAssertEqual(found?.environmentID, "env-a"); XCTAssertEqual(found?.packagedCLI, cli)
+        XCTAssertEqual(read, [200], "A codex.exe outside Desktop's own CLI images is never read")
+
+        environments[300] = "env-b"
+        XCTAssertNil(select([(200, 100), (300, 100)]), "Several executors are ambiguous")
+        environments[200] = nil
+        XCTAssertEqual(select([(200, 100), (300, 100)])?.environmentID, "env-b", "Desktop's staged CLI is recognized")
+        environments[200] = "env-a"; environments[300] = nil
+
+        images[100] = image(100, 25, desktop.executable)
+        XCTAssertNil(select([(200, 100)]), "A parent started after its child is a reused PID")
+        images[100] = desktop; packaged = []
+        XCTAssertNil(select([(200, 100)]), "The parent must carry the Codex package identity")
+        packaged = [100]; environments[200] = "bad id"
+        XCTAssertNil(select([(200, 100)]), "An environment ID outside the expected form is refused")
+    }
+
     func testInstalledDesktopExecutorAndPluginInADisposableProfile() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["PACER_DURABLE_DESKTOP_QA"] == "1",
             "Requires a running Store Codex Desktop executor; run with PACER_DURABLE_DESKTOP_QA=1.")
-        let pipe = try WindowsDesktopTransport.connectCodex(); defer { pipe.cancel() }
-        let peer = try XCTUnwrap(pipe.peerIdentity), package = try XCTUnwrap(pipe.codexPackage)
-        let executor = try XCTUnwrap(WindowsDurableExecutor.find(desktop: peer, package: package))
+        let executor = try XCTUnwrap(WindowsDurableExecutor.findRunning())
         let root = try fixtureDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let reporter = try prepareReporter(root: root)
         let config = root.appendingPathComponent("config.toml")
@@ -147,9 +232,7 @@ final class WindowsDurableTests: XCTestCase {
     func testLiveCatalogReadOnly() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["PACER_DURABLE_CATALOG_QA"] == "1",
             "Opt in to one read-only catalog request using the current Desktop login.")
-        let pipe = try WindowsDesktopTransport.connectCodex(); defer { pipe.cancel() }
-        let peer = try XCTUnwrap(pipe.peerIdentity), package = try XCTUnwrap(pipe.codexPackage)
-        let executor = try XCTUnwrap(WindowsDurableExecutor.find(desktop: peer, package: package))
+        let executor = try XCTUnwrap(WindowsDurableExecutor.findRunning())
         let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
         let client = CodexClient(executable: executor.packagedCLI, home: home, timeout: 8)
         let credentials: (request: URLRequest, scope: String)

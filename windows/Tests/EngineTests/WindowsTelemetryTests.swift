@@ -34,15 +34,19 @@ final class WindowsTelemetryTests: XCTestCase {
             "endTimeUnixNano": "1790000002000000000", "attributes": attributes]
         try JSONSerialization.data(withJSONObject: ["resourceSpans": [["scopeSpans": [["spans": [span]]]]]]).write(to: file)
         let script = #"""
-        import gzip,json,socket,sys,os,shutil
+        import contextlib,gzip,json,socket,sys,os,shutil
         os.environ['PATH']=os.path.join(os.environ['SystemRoot'],'System32')
         assert all(shutil.which(name) is None for name in ('python','python3','py'))
         data=open(sys.argv[2],'rb').read();statuses=[]
-        for body,encoding in [(data,'identity'),(gzip.compress(data,mtime=0),'gzip')]:
-            with socket.create_connection(('127.0.0.1',int(sys.argv[1])),2) as client:
+        with contextlib.ExitStack() as sockets:
+            pending=[]
+            for body,encoding in [(data,'identity'),(gzip.compress(data,mtime=0),'gzip')]*2:
+                client=sockets.enter_context(socket.create_connection(('127.0.0.1',int(sys.argv[1])),2))
                 client.settimeout(2)
                 wire=('POST /v1/traces HTTP/1.1\r\nContent-Type: application/json\r\nContent-Encoding: '+encoding+'\r\nContent-Length: '+str(len(body))+'\r\n\r\n').encode()+body
-                for offset in range(0,len(wire),17):client.sendall(wire[offset:offset+17])
+                client.sendall(wire[:17]);pending.append((client,wire))
+            for client,wire in pending:
+                for offset in range(17,len(wire),17):client.sendall(wire[offset:offset+17])
                 reply=b''
                 while True:
                     part=client.recv(4096)
@@ -54,9 +58,9 @@ final class WindowsTelemetryTests: XCTestCase {
         let result = await WindowsSubprocess.capture(executable: try python,
             arguments: ["-S", "-c", script, String(receiver.listeningPort), WindowsCodexExecutableDiscovery.path(file)], timeout: 5, limit: 4096)
         let statuses = try JSONDecoder().decode([Int].self, from: XCTUnwrap(result))
-        XCTAssertEqual(statuses, [200, 200]); XCTAssertEqual(frames.all.count, 2)
+        XCTAssertEqual(statuses, [200, 200, 200, 200]); XCTAssertEqual(frames.all.count, 4)
         XCTAssertFalse(frames.all.contains { String(decoding: $0, as: UTF8.self).contains("PRIVATE") })
-        XCTAssertEqual(receiver.counters.httpRequests, 2); XCTAssertEqual(receiver.counters.projectedRequests, 2)
+        XCTAssertEqual(receiver.counters.httpRequests, 4); XCTAssertEqual(receiver.counters.projectedRequests, 4)
         let port = receiver.listeningPort
         receiver.stop()
         let replacement = ClaudeActivityTelemetry(port: port) { _ in }
@@ -135,17 +139,18 @@ final class WindowsTelemetryTests: XCTestCase {
         executors={'bash':[str(Path(os.environ['ProgramFiles'])/'Git/bin/bash.exe'),'--noprofile','--norc','-c'],
             'powershell':[str(system/'WindowsPowerShell/v1.0/powershell.exe'),'-NoProfile','-NonInteractive','-Command']}
         results=[]
+        # Only a hang guard: a cold PowerShell on a hosted runner has taken over 5 s to start.
         for route in routes:
             for shell,prefix in executors.items():
                 started=time.monotonic()
-                result=subprocess.run(prefix+[route['command']],env=env,input=b'{}',capture_output=True,timeout=5,
+                result=subprocess.run(prefix+[route['command']],env=env,input=b'{}',capture_output=True,timeout=30,
                     creationflags=subprocess.CREATE_NO_WINDOW)
                 results.append({'mode':route['mode'],'executor':shell,'status':200 if result.stdout.strip()==b'200' else 0,
                     'exit':result.returncode,'errorBytes':len(result.stderr),'milliseconds':round((time.monotonic()-started)*1000)})
         print(json.dumps(results))
         """#
         let arguments = String(decoding: try JSONSerialization.data(withJSONObject: routes), as: UTF8.self)
-        let result = await WindowsSubprocess.capture(executable: python, arguments: ["-S", "-c", driver, arguments], timeout: 30, limit: 16384)
+        let result = await WindowsSubprocess.capture(executable: python, arguments: ["-S", "-c", driver, arguments], timeout: 200, limit: 16384)
         let results = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(result)) as? [[String: Any]])
         XCTAssertEqual(results.count, routes.count * 2)
         for item in results {

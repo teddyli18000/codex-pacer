@@ -18,6 +18,7 @@ internal static class CodexSettingsChecks
 {
     internal static async Task Run(string language, bool dark, string output)
     {
+        await CheckCompactionHints(language, dark, output);
         await using var engine = new EngineClient();
         var preferences = new DesktopPreferences { IslandAppearance = "classic", LastSettingsPane = "codex", ProviderModes = new()
             { ["codex"] = "enabled", ["claude"] = "enabled", ["deepseek"] = "enabled" } };
@@ -32,12 +33,17 @@ internal static class CodexSettingsChecks
         try
         {
             window.Show(); await Dispatcher.Yield(DispatcherPriority.ContextIdle);
-            Check(Find<TextBlock>(window, "settings.codex.cli.status").Text == ui.Text("provider.state.searching"),
+            Check(Find<TextBlock>(window, "settings.codex.monitoring").Text == ui.Text("monitoring.checking"),
                 "Opening settings before engine initialization must wait instead of reporting a failed source check");
             await engine.StartAsync(Path.Combine(AppContext.BaseDirectory, "Engine/PacerEngine.exe"), true, language,
                 preferences.EngineConfiguration(), referenceFixture: true);
             ready.TrySetResult();
-            await Until(() => Find<TextBlock>(window, "settings.codex.cli.status").Text == ui.Text("provider.state.found"), "The provider page must inspect its saved CLI source");
+            await Until(() => Find<TextBlock>(window, "settings.codex.monitoring").Text.StartsWith(ui.Text("monitoring.on"), StringComparison.Ordinal),
+                "The provider page's first row says Codex's tasks are monitored");
+            // Every module page's Status card: task monitoring, account, usage, in that order.
+            Check(Find<TextBlock>(window, "settings.codex.account").Text.StartsWith(ui.Text("claude.account.signed_in"), StringComparison.Ordinal)
+                && Find<TextBlock>(window, "settings.codex.quota").IsVisible && !Descendants(window).OfType<FrameworkElement>().Any(value => AutomationProperties.GetAutomationId(value) == "settings.codex.cli.status"),
+                "Codex's Status card reads task monitoring, account and usage, with the CLI folded into monitoring");
             Check(Math.Abs(window.ClientContent.ActualWidth - SettingsWindow.DefaultWidth) < 0.5 && Math.Abs(window.ClientContent.ActualHeight - SettingsWindow.DefaultHeight) < 0.5,
                 "The provider page must keep the original Mac client and sidebar dimensions");
             var module = Find<CheckBox>(window, "settings.codex.enabled");
@@ -61,16 +67,39 @@ internal static class CodexSettingsChecks
                 "Enabling Codex progress must reach the engine and show the dashed ring");
             Toggle(progress);
             await Until(() => !session.Current.CodexProgressRing && progress.IsEnabled, "Codex progress can be turned off again");
-            // Remote Control lives on Remote, as on the Mac.
-            await window.NavigateAsync("remote"); await Dispatcher.Yield(DispatcherPriority.ContextIdle);
-            var remote = Find<CheckBox>(window, "settings.connections.remote_control");
-            Check(remote.IsEnabled && remote.IsChecked == false, "Remote Control starts disabled");
-            Toggle(remote);
-            await Until(() => session.Current.MonitorRemoteControl && remote.IsEnabled, "Enabling Remote Control must await engine acknowledgement");
-            Check(Find<Button>(window, "settings.connections.refresh_remote_control").IsVisible, "Device refresh belongs in Remote settings");
-            Toggle(remote);
-            await Until(() => !session.Current.MonitorRemoteControl && remote.IsEnabled, "Disabling Remote Control must await engine acknowledgement");
-            Check(!Find<Button>(window, "settings.connections.refresh_remote_control").IsVisible, "Disabled monitoring hides device refresh");
+            // Dot tasks and Codex's hooks live on Codex's page, as Claude's cloud projects and hooks live on Claude's.
+            Check(Find<Button>(window, "settings.codex.monitoring.info").IsVisible, "Codex's hooks are explained behind its monitoring row's info button");
+            var durable = Find<CheckBox>(window, "settings.codex.dot_tasks");
+            Check(durable.IsEnabled && durable.IsChecked == false, "Dot starts disabled");
+            Toggle(durable);
+            await Until(() => session.Current.MonitorDurable && durable.IsEnabled, "Enabling Dot must await engine acknowledgement");
+            Toggle(durable);
+            await Until(() => !session.Current.MonitorDurable && durable.IsEnabled, "Disabling Dot must await engine acknowledgement");
+            await window.NavigateAsync("layout", "expandedPanel");
+            await Until(() => Descendants(window).OfType<CheckBox>().Any(value => AutomationProperties.GetAutomationId(value) == "panel.option.showContextLevel"), "Tasks inspector loads");
+            window.SelectPanelBlock("tasks");
+            var context = Find<CheckBox>(window, "panel.option.showContextLevel");
+            Check(context.IsChecked == true && AutomationProperties.GetName(context) == ui.Text("main.panel.context_level"), "Context usage defaults on");
+            var info = Find<Button>(window, "panel.option.showContextLevel.info");
+            Invoke(info); await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            var help = Descendants(window).OfType<TextBlock>().Single(text => text.IsVisible && text.Text == ui.Text("main.panel.context_level_help"));
+            help.BringIntoView(); window.UpdateLayout();
+            window.CapturePreview(Path.Combine(output, "context-switch-" + name + ".png"));
+            await PresentationWait.CommandSnapshotAsync(engine, "demoStage", new { demoStage = 4 });
+            Toggle(context);
+            // The switch shows Core's projection of the saved choice, which can land after the save; toggling sooner turns a stale "on" off again.
+            await Until(() => context.IsEnabled && context.IsChecked == false && session.Current.ExpandedPanelOptions?.Contains("\"showContextLevel\":false", StringComparison.Ordinal) == true
+                && engine.LatestSnapshot?.ExpandedPanel?.Options.ShowContextLevel == false, "Disabling the switch persists false, reaches Core and shows off");
+            Check(engine.LatestSnapshot?.Presentation?.Rows.Any(row => row.CompactingSince != null && row.ContextLevel == null
+                && row.Status == ui.Text("activity.compacting_context")) == true, "Hiding context keeps the compacting status");
+            Toggle(context);
+            await Until(() => context.IsEnabled && session.Current.ExpandedPanelOptions?.Contains("showContextLevel", StringComparison.Ordinal) == false
+                && engine.LatestSnapshot?.ExpandedPanel?.Options.ShowContextLevel == true, "Enabling the switch omits the default key",
+                // A failed apply (an engine refusal or timeout) rolls the choice back and says so in the issue line.
+                () => $"enabled {context.IsEnabled}, checked {context.IsChecked}, options {session.Current.ExpandedPanelOptions ?? "null"}, "
+                    + $"core {engine.LatestSnapshot?.ExpandedPanel?.Options.ShowContextLevel}, issue \"{Descendants(window).OfType<TextBlock>().FirstOrDefault(text => AutomationProperties.GetAutomationId(text) == "settings.issue")?.Text}\" "
+                    + $"(apply failed reads \"{ui.Text("windows.settings.apply_failed")}\")");
+            await PresentationWait.CommandSnapshotAsync(engine, "demoStage", new { demoStage = 0 });
             await window.NavigateAsync("codex"); await window.WaitForSourceInspectionAsync(); await Dispatcher.Yield(DispatcherPriority.ContextIdle);
             module = Find<CheckBox>(window, "settings.codex.enabled");
             int sourceConfigurations = configurations;
@@ -137,7 +166,7 @@ internal static class CodexSettingsChecks
                     "The recovery action must select the actual Codex source pane");
             }
             finally { linkWindow.Close(); }
-            await Until(() => Find<TextBlock>(window, "settings.codex.cli.status").Text == ui.Text("provider.state.found"), "Reopening must reload the acknowledged source");
+            await Until(() => Find<TextBlock>(window, "settings.codex.monitoring").Text.StartsWith(ui.Text("monitoring.on"), StringComparison.Ordinal), "Reopening must reload the acknowledged source");
             Check(Find<TextBox>(window, "settings.codex.executable").Text == session.Current.CodexExecutable,
                 "Provider navigation must retain the saved normalized executable");
             int beforeConcurrentEdit = configurations;
@@ -159,7 +188,7 @@ internal static class CodexSettingsChecks
             Invoke(Find<Button>(window, "settings.recovery_restart")); await Until(() => restarts == 1, "The recovery restart must reach the lifecycle owner without requiring navigation");
             await engine.SendAsync("shutdown");
             await Until(() => engine.IsConnectionClosed && !Descendants(window).OfType<QuotaHistoryChart>().Any()
-                && Find<TextBlock>(window, "settings.codex.cli.status").Text == ui.Text("provider.state.failed"),
+                && Find<TextBlock>(window, "settings.codex.monitoring").Text == ui.Text("windows.connection.closed"),
                 "A stopped engine cannot leave a fresh chart or a successful source check on screen");
             await engine.DisposeAsync();
             var offlineSession = new PreferencesSession(preferences, _ => Task.CompletedTask, _ => true);
@@ -167,9 +196,9 @@ internal static class CodexSettingsChecks
             try
             {
                 offline.Show(); await offline.WaitForSourceInspectionAsync();
-                Check(Find<TextBlock>(offline, "settings.codex.cli.status").Text == ui.Text("provider.state.failed")
-                    && Find<Button>(offline, "settings.codex.rescan").IsVisible,
-                    "A stopped engine must report a failed check and permit retry without claiming that the CLI is missing");
+                Check(Find<TextBlock>(offline, "settings.codex.monitoring").Text == ui.Text("windows.connection.closed")
+                    && !Find<Button>(offline, "settings.codex.monitoring.action").IsVisible,
+                    "A stopped engine must say the connection closed without claiming that the CLI is missing");
                 Check(!Descendants(offline).OfType<QuotaHistoryChart>().Any()
                     && Descendants(offline).OfType<TextBlock>().Any(value => value.Text == ui.Text("windows.connection.closed")),
                     "Reopening settings after disconnection must hide old account and chart values immediately");
@@ -184,6 +213,78 @@ internal static class CodexSettingsChecks
         }
         finally { window.AllowClose = true; window.Close(); ready.TrySetCanceled(); }
     }
+    private static async Task CheckCompactionHints(string language, bool dark, string output)
+    {
+        var ui = UiText.For(language == "zh-Hans");
+        await using var engine = new EngineClient();
+        await engine.StartAsync(Environment.ProcessPath!, true, "compactionHints", referenceFixture: true);
+        var session = new PreferencesSession(new DesktopPreferences { LastSettingsPane = "overview" }, _ => Task.CompletedTask, _ => true);
+        int guideLinks = 0;
+        var window = new SettingsWindow(ui, session, new Startup(), true, dark, engine, guideLinkLauncher: _ => { guideLinks++; return true; })
+            { ShowActivated = false, ShowInTaskbar = false };
+        Task Publish(object hooks) => PresentationWait.CommandSnapshotAsync(engine, "setHooks", new
+        {
+            modules = new[] { new EngineModule("codex", "enabled", true, true, Monitoring: new("on", "success", ui.Text("monitoring.on"))) },
+            hooks
+        });
+        TextBlock? Hint() => Descendants(window).OfType<TextBlock>().SingleOrDefault(text => text.IsVisible && AutomationProperties.GetAutomationId(text) == "settings.codex.compaction.hint");
+        Button UpdateButton() => Find<Button>(window, "settings.codex.hooks.update");
+        var available = new { state = "running", updateAvailable = true };
+        try
+        {
+            window.Show();
+            foreach (string pane in new[] { "overview", "codex" })
+            {
+                await window.NavigateAsync(pane);
+                foreach (string state in new[] { "running", "needsApproval", "settingUp", "off", "installFailed", "needsCodexUpdate", "notInstalled" })
+                {
+                    await Publish(new { state, updateAvailable = false });
+                    Check(Hint() == null, $"No hook update on {pane} while {state}");
+                }
+                await Publish(new { state = "running" });
+                Check(Hint() == null, "Snapshots without the update flag leave the hint hidden");
+                await Publish(available);
+                await Until(() => Hint()?.Text == ui.Text("codex.hooks.update_hint"), "Hook update text on " + pane);
+                var hint = Hint()!;
+                var update = UpdateButton();
+                Check(hint.FontSize == 12 && hint.TextWrapping == TextWrapping.Wrap && update.IsVisible && update.IsEnabled
+                    && Equals(update.Content, ui.Text("codex.hooks.update")), "The hint shows an Update button on " + pane);
+                hint.BringIntoView(); window.UpdateLayout();
+                window.CapturePreview(Path.Combine(output, $"context-hint-{pane}-{language}-{(dark ? "dark" : "light")}.png"));
+            }
+            Check(Find<TextBlock>(window, "settings.codex.monitoring").Text == ui.Text("monitoring.on")
+                && await engine.QueryAsync<int>("inspectHookUpdates") == 0, "Monitoring stays on until the user chooses Update");
+            await window.NavigateAsync("general");
+            Check(Hint() == null, "General has no hook update");
+            await window.NavigateAsync("codex");
+            Invoke(UpdateButton());
+            await Until(() => !UpdateButton().IsEnabled, "Update is disabled while the command is pending");
+            await window.NavigateAsync("overview");
+            Check(!UpdateButton().IsEnabled, "Switching panes keeps the pending update disabled");
+            await engine.SendAsync("finishHookUpdate", new { reject = false });
+            await Until(() => engine.LatestSnapshot?.CodexHooks is { State: "needsApproval", Pending: 9, OpensSettings: true } && Hint() == null,
+                "The update offer disappears when all nine hooks need approval");
+            Check(await engine.QueryAsync<int>("inspectHookUpdates") == 1 && guideLinks == 0 && CodexHooksGuideFloat.Current == null,
+                "One click sends one update command and leaves the guide closed");
+            await Publish(available);
+            Invoke(UpdateButton());
+            await Until(() => !UpdateButton().IsEnabled, "Overview disables Update while waiting for the engine");
+            await engine.SendAsync("finishHookUpdate", new { reject = true });
+            await Until(() => Find<TextBlock>(window, "settings.issue") is { IsVisible: true } issue
+                && issue.Text == ui.Text("windows.connection.refresh_failed") && UpdateButton().IsEnabled,
+                "A rejected update shows the Settings issue and enables Update again");
+            await window.NavigateAsync("codex");
+            var retry = UpdateButton();
+            Invoke(retry);
+            await Until(() => !retry.IsEnabled, "The user can retry the update");
+            await engine.SendAsync("shutdown");
+            await Until(() => engine.IsConnectionClosed && Hint() == null && retry.IsEnabled
+                && Find<TextBlock>(window, "settings.issue").Text == ui.Text("windows.connection.refresh_failed"),
+                "A closed connection ends the pending update and shows the Settings issue");
+        }
+        finally { CodexHooksGuideFloat.Current?.Close(); window.AllowClose = true; window.Close(); }
+    }
+
     private static T Find<T>(DependencyObject root, string id) where T : FrameworkElement
         => Descendants(root).OfType<T>().Single(value => AutomationProperties.GetAutomationId(value) == id);
     private static void Edit(TextBox field, string value)
@@ -191,8 +292,12 @@ internal static class CodexSettingsChecks
     private static void Enter(TextBox field) => field.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(field), Environment.TickCount, Key.Enter) { RoutedEvent = Keyboard.KeyDownEvent });
     private static void Toggle(CheckBox check) => ((IToggleProvider)new CheckBoxAutomationPeer(check).GetPattern(PatternInterface.Toggle)).Toggle();
     private static void Invoke(Button button) => ((IInvokeProvider)new ButtonAutomationPeer(button).GetPattern(PatternInterface.Invoke)).Invoke();
-    private static async Task Until(Func<bool> condition, string message)
-    { var clock = Stopwatch.StartNew(); while (!condition() && clock.Elapsed < PresentationWait.Limit) await Task.Delay(25); Check(condition(), message); await Dispatcher.Yield(DispatcherPriority.ContextIdle); }
+    /// `detail` describes the state a timed-out wait ended in.
+    private static async Task Until(Func<bool> condition, string message, Func<string>? detail = null)
+    {
+        var clock = Stopwatch.StartNew(); while (!condition() && clock.Elapsed < PresentationWait.Limit) await Task.Delay(25);
+        Check(condition(), detail == null || condition() ? message : message + " (" + detail() + ")"); await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+    }
     private static void Check(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
     private sealed class Startup : IStartupRegistration
     { public StartupRegistrationState Read() => new(false, true); public bool Set(bool enabled) => true; }
